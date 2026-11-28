@@ -1,0 +1,862 @@
+"""策略核心（無 Streamlit 相依）：讀 K 線 → 指標 → 交易型態 → 候選訊號 → AI(LightGBM) 過濾
+→ AI 智慧止損/止盈 → 訊號寫入 strategy_signal_outbox。
+
+後端（backend/）與前端（frontend/chart_ui.py）共用同一份程式，BTC / ETH / XAU 只差 CoinConfig。
+原本三個 *_chart.py 各複製了一份 1200 行，現在只剩這一份。
+"""
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+from sqlalchemy import text
+
+from .config import TAIWAN_TZ, OUTBOX_WRITER_USER  # noqa: F401  (OUTBOX_WRITER_USER 供外部匯入)
+from .db import get_engine
+
+
+@dataclass(frozen=True)
+class CoinConfig:
+    symbol: str          # 例如 "BTC"
+    pair: str            # OKX 合約代號，例如 "BTC-USDT-SWAP"
+    table: str           # K 線資料表，例如 "btc_contract_klines"
+    y_scale: float = 1.0  # 圖表 Y 軸留白倍率（越大 K 棒越矮）
+
+
+COINS = {
+    "BTC": CoinConfig("BTC", "BTC-USDT-SWAP", "btc_contract_klines"),
+    "ETH": CoinConfig("ETH", "ETH-USDT-SWAP", "eth_contract_klines"),
+    "XAU": CoinConfig("XAU", "XAU-USDT-SWAP", "xau_contract_klines"),
+}
+
+TF_STEP = {"5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h"}
+OUTBOX_TABLE = "strategy_signal_outbox"
+FEATURE_COLS = ["RSI", "vol_ratio", "body_ratio", "atr_ratio", "ema_diff", "macro_trend_bias", "macro_sentiment", "pattern_bullish_score", "pattern_bearish_score", "dir_sign"]
+
+# 只有「已收盤」的 K 線上的訊號才允許寫入資料庫（避免未收盤K線的訊號跳出後又消失，卻已被永久記錄）
+CONFIRM_DELAY_SEC = 15  # 收盤後多等幾秒，讓資料源把該根 K 線的最終值寫完
+
+
+def _is_bar_closed(open_time, tf):
+    """該根 K 線（以 open_time 表示）是否已經收盤。open_time 為台北時間、無時區。"""
+    step = pd.Timedelta(TF_STEP.get(str(tf).lower(), "5min"))
+    now_tw = pd.Timestamp(datetime.now(TAIWAN_TZ).replace(tzinfo=None))
+    return pd.Timestamp(open_time) + step + pd.Timedelta(seconds=CONFIRM_DELAY_SEC) <= now_tw
+
+
+def _log(msg, tag="core"):
+    try:
+        print(f"[{tag}] {datetime.now(TAIWAN_TZ).strftime('%m-%d %H:%M:%S')} {msg}", flush=True)
+    except Exception:
+        pass
+
+
+def _engine():
+    return get_engine("strategy", pool_size=3, max_overflow=2)
+
+
+def ensure_schema():
+    """建立 outbox 資料表與索引（可重複呼叫）。後端啟動時呼叫一次。"""
+    engine = _engine()
+    with engine.begin() as conn:
+        conn.execute(text(f"""
+            CREATE TABLE IF NOT EXISTS {OUTBOX_TABLE} (
+                id BIGSERIAL PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                signal_time_taipei TIMESTAMPTZ NOT NULL,
+                direction TEXT NOT NULL,
+                entry_price DOUBLE PRECISION,
+                stop_loss DOUBLE PRECISION,
+                take_profit DOUBLE PRECISION,
+                status TEXT NOT NULL DEFAULT 'pending',
+                sent_at TIMESTAMPTZ,
+                error_message TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """))
+        # 舊表補欄位（Discord 通知用）。
+        # 若 status 欄位是這次才新增，把既有的歷史訊號標成 sent，避免第一次啟動把舊訊號全部重發到 Discord。
+        has_status = conn.execute(text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = :t AND column_name = 'status'"
+        ), {"t": OUTBOX_TABLE}).first() is not None
+        for col, ddl in (("status", "TEXT NOT NULL DEFAULT 'pending'"),
+                         ("sent_at", "TIMESTAMPTZ"),
+                         ("error_message", "TEXT")):
+            conn.execute(text(f"ALTER TABLE {OUTBOX_TABLE} ADD COLUMN IF NOT EXISTS {col} {ddl}"))
+        if not has_status:
+            conn.execute(text(f"UPDATE {OUTBOX_TABLE} SET status = 'sent', sent_at = COALESCE(sent_at, now())"))
+    for cfg in COINS.values():
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    f"CREATE INDEX IF NOT EXISTS idx_{cfg.symbol.lower()}_klines_tf_time "
+                    f"ON {cfg.table} (timeframe, open_time DESC);"
+                ))
+        except Exception as e:
+            _log(f"建立 {cfg.table} 索引略過：{e}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_sym_tf_time "
+                f"ON {OUTBOX_TABLE} (symbol, timeframe, signal_time_taipei);"
+            ))
+    except Exception as e:
+        _log(f"建立 outbox 唯一索引略過：{e}")
+
+
+_SAVED_CACHE = set()
+_SAVED_LOCK = threading.Lock()
+
+
+def save_all_signals_to_outbox(symbol, tf, view_df):
+    """有訊號（且已有止損/止盈、K 線已收盤）就寫入 strategy_signal_outbox；已寫過的不重複寫。"""
+    try:
+        sigs = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]]
+        sigs = sigs[sigs["Stop_Loss"].notna() & sigs["Take_Profit"].notna()]
+        if sigs.empty:
+            return
+        sigs = sigs[[_is_bar_closed(t, tf) for t in sigs["open_time"]]]
+        if sigs.empty:
+            return
+        with _SAVED_LOCK:
+            if len(_SAVED_CACHE) > 10000:
+                _SAVED_CACHE.clear()
+        rows, keys = [], []
+        tf_l = str(tf).lower()
+        for _, r in sigs.iterrows():
+            t0 = pd.Timestamp(r["open_time"])
+            cache_key = (symbol, tf_l, t0)
+            if cache_key in _SAVED_CACHE:
+                continue
+            price = r["Sig_Price"] if pd.notna(r.get("Sig_Price")) else r["close_price"]
+            rows.append({
+                "sym": symbol, "tf": tf_l,
+                "t0": t0.to_pydatetime().replace(tzinfo=TAIWAN_TZ),
+                "d": "LONG" if bool(r["Long_Signal"]) else "SHORT",
+                "e": float(price), "sl": float(r["Stop_Loss"]), "tp": float(r["Take_Profit"]),
+            })
+            keys.append(cache_key)
+        if not rows:
+            return
+        with _engine().begin() as conn:
+            conn.execute(
+                text(f"""
+                    INSERT INTO {OUTBOX_TABLE}
+                        (symbol, timeframe, signal_time_taipei, direction, entry_price, stop_loss, take_profit)
+                    VALUES (:sym, :tf, :t0, :d, :e, :sl, :tp)
+                    ON CONFLICT DO NOTHING
+                """),
+                rows,
+            )
+        with _SAVED_LOCK:
+            _SAVED_CACHE.update(keys)
+    except Exception as e:
+        _log(f"寫入 {OUTBOX_TABLE} 失敗：{e}", tag=symbol.lower())
+
+
+def _load_outbox_signals(symbol, tf, since_time):
+    try:
+        with _engine().connect() as conn:
+            df = pd.read_sql(
+                text(f"""
+                    SELECT signal_time_taipei, direction, entry_price, stop_loss, take_profit
+                    FROM {OUTBOX_TABLE}
+                    WHERE UPPER(symbol) LIKE :sym AND LOWER(timeframe) = :tf
+                    ORDER BY id DESC LIMIT 500
+                """),
+                con=conn, params={"sym": symbol + "%", "tf": str(tf).lower()},
+            )
+        if df.empty:
+            return {}
+        t = pd.to_datetime(df["signal_time_taipei"], errors="coerce")
+        if getattr(t.dt, "tz", None) is not None:
+            t = t.dt.tz_convert("Asia/Taipei").dt.tz_localize(None)
+        ep = pd.to_numeric(df["entry_price"], errors="coerce")
+        sl = pd.to_numeric(df["stop_loss"], errors="coerce")
+        tp = pd.to_numeric(df["take_profit"], errors="coerce")
+        since = pd.Timestamp(since_time)
+        out = {}
+        for ts, d, e, l, p_ in zip(t, df["direction"].astype(str).str.strip().str.upper(), ep, sl, tp):
+            if pd.isna(ts) or ts < since:
+                continue
+            if "LONG" in d or "BUY" in d or "多" in d:
+                out[ts] = ("LONG", e, l, p_)
+            elif "SHORT" in d or "SELL" in d or "空" in d:
+                out[ts] = ("SHORT", e, l, p_)
+        return out
+    except Exception:
+        return {}
+
+
+# 前端可以用 set_outbox_loader() 換成帶 st.cache_data 的版本；後端直接讀資料庫
+outbox_loader = _load_outbox_signals
+
+
+def set_outbox_loader(fn):
+    global outbox_loader
+    outbox_loader = fn
+
+
+def load_historical_data(cfg, tf=None, days=95):
+    try:
+        cols = "timeframe, open_time, open_price, high_price, low_price, close_price, volume"
+        tfs = [tf] if tf else ["5m", "15m", "1h", "4h"]
+        dfs = []
+        with _engine().connect() as conn:
+            for t_item in tfs:
+                limit_rows = 30000 if t_item == "5m" else (10000 if t_item == "15m" else 3000)
+                sql = text(f"""
+                    SELECT {cols} FROM {cfg.table}
+                    WHERE timeframe = :tf
+                    ORDER BY open_time DESC
+                    LIMIT :lim
+                """)
+                part = pd.read_sql(sql, con=conn, params={"tf": t_item, "lim": limit_rows})
+                if not part.empty:
+                    dfs.append(part)
+        if not dfs:
+            return pd.DataFrame()
+        raw = pd.concat(dfs, ignore_index=True)
+        df = raw.drop_duplicates(subset=["timeframe", "open_time"], keep="last").sort_values("open_time").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+    df["symbol"] = cfg.symbol
+    if pd.api.types.is_numeric_dtype(df["open_time"]):
+        sample_value = df["open_time"].iloc[0] if not df["open_time"].empty else 0
+        unit = "ms" if sample_value > 10_000_000_000 else "s"
+        df["open_time"] = pd.to_datetime(df["open_time"], unit=unit, errors="coerce", utc=True)
+    else:
+        df["open_time"] = pd.to_datetime(df["open_time"], errors="coerce", utc=True)
+    df["open_time"] = df["open_time"].dt.tz_convert("Asia/Taipei").dt.tz_localize(None)
+    for col in ["open_price", "high_price", "low_price", "close_price", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df.dropna(subset=["open_time", "open_price", "high_price", "low_price", "close_price", "volume"])
+
+
+def detect_chart_patterns(df):
+    """識別交易型態：W底、頭肩頂、M頂、頭肩底、收斂三角、上漲旗型、下跌旗型"""
+    df = df.copy()
+    n = len(df)
+    
+    w_bottom = np.zeros(n)
+    m_top = np.zeros(n)
+    hs_bottom = np.zeros(n)
+    hs_top = np.zeros(n)
+    triangle = np.zeros(n)
+    bull_flag = np.zeros(n)
+    bear_flag = np.zeros(n)
+    
+    if n >= 35:
+        highs = df["high_price"].values
+        lows = df["low_price"].values
+        closes = df["close_price"].values
+        
+        for i in range(30, n):
+            h_sub = highs[i-30:i+1]
+            l_sub = lows[i-30:i+1]
+            c_sub = closes[i-30:i+1]
+            
+            recent_lows_idx = np.argsort(l_sub[:25])[:3]
+            if len(recent_lows_idx) >= 2:
+                sorted_idx = sorted(recent_lows_idx)
+                if abs(l_sub[sorted_idx[0]] - l_sub[sorted_idx[1]]) / l_sub[sorted_idx[0]] < 0.008:
+                    w_bottom[i] = 1.0
+                if len(sorted_idx) >= 3 and l_sub[sorted_idx[1]] < l_sub[sorted_idx[0]] and l_sub[sorted_idx[1]] < l_sub[sorted_idx[2]]:
+                    hs_bottom[i] = 1.0
+
+            recent_highs_idx = np.argsort(h_sub[:25])[-3:]
+            if len(recent_highs_idx) >= 2:
+                sorted_idx = sorted(recent_highs_idx)
+                if abs(h_sub[sorted_idx[0]] - h_sub[sorted_idx[1]]) / h_sub[sorted_idx[0]] < 0.008:
+                    m_top[i] = 1.0
+                if len(sorted_idx) >= 3 and h_sub[sorted_idx[1]] > h_sub[sorted_idx[0]] and h_sub[sorted_idx[1]] > h_sub[sorted_idx[2]]:
+                    hs_top[i] = 1.0
+
+            h_std = np.std(h_sub[-15:])
+            l_std = np.std(l_sub[-15:])
+            if h_std < np.std(h_sub[:15]) * 0.7 and l_std < np.std(l_sub[:15]) * 0.7:
+                triangle[i] = 1.0
+
+            price_change_prev = (c_sub[10] - c_sub[0]) / c_sub[0]
+            flag_range_std = np.std(c_sub[10:])
+            if price_change_prev > 0.02 and flag_range_std < np.std(c_sub[:10]) * 0.8:
+                bull_flag[i] = 1.0
+            elif price_change_prev < -0.02 and flag_range_std < np.std(c_sub[:10]) * 0.8:
+                bear_flag[i] = 1.0
+
+    df["pattern_W_Bottom"] = w_bottom
+    df["pattern_M_Top"] = m_top
+    df["pattern_HS_Bottom"] = hs_bottom
+    df["pattern_HS_Top"] = hs_top
+    df["pattern_Triangle"] = triangle
+    df["pattern_Bull_Flag"] = bull_flag
+    df["pattern_Bear_Flag"] = bear_flag
+    
+    df["pattern_bullish_score"] = w_bottom + hs_bottom + triangle * 0.5 + bull_flag
+    df["pattern_bearish_score"] = m_top + hs_top + triangle * 0.5 + bear_flag
+    return df
+
+
+def calculate_trendline_channel(df, window=30, num_dev=1.8):
+    df = df.copy()
+    close = df["close_price"].astype(float).values
+    n = len(close)
+    mid = np.full(n, np.nan)
+    upper = np.full(n, np.nan)
+    lower = np.full(n, np.nan)
+    if n >= window:
+        x = np.arange(window, dtype=float)
+        xc = x - x.mean()
+        sxx = float((xc ** 2).sum())
+        wins = np.lib.stride_tricks.sliding_window_view(close, window)
+        ym = wins.mean(axis=1)
+        yc = wins - ym[:, None]
+        slope = (yc @ xc) / sxx
+        intercept = ym - slope * x.mean()
+        center = slope * (window - 1) + intercept
+        resid = yc - slope[:, None] * xc[None, :]
+        std = resid.std(axis=1)
+        mid[window - 1:] = center
+        upper[window - 1:] = center + num_dev * std
+        lower[window - 1:] = center - num_dev * std
+    df["Trend_Mid"] = mid
+    df["Trend_Resistance"] = upper
+    df["Trend_Support"] = lower
+    return df
+
+
+def calculate_indicators(df, tf):
+    df = df.copy()
+    df["EMA_21"] = df["close_price"].ewm(span=21, adjust=False).mean()
+    df["EMA_50"] = df["close_price"].ewm(span=50, adjust=False).mean()
+    df["EMA_100"] = df["close_price"].ewm(span=100, adjust=False).mean()
+
+    win = 20 if tf in ["5m", "15m"] else 40
+    dev = 1.5 if tf in ["5m", "15m"] else 2.0
+    df = calculate_trendline_channel(df, win, dev)
+    df = detect_chart_patterns(df)
+
+    delta = df["close_price"].diff()
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["RSI"] = (100 - 100 / (1 + rs)).fillna(50)
+
+    high_low = df["high_price"] - df["low_price"]
+    high_close = (df["high_price"] - df["close_price"].shift()).abs()
+    low_close = (df["low_price"] - df["close_price"].shift()).abs()
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    df["ATR"] = tr.rolling(14).mean()
+    df["Vol_SMA20"] = df["volume"].rolling(20).mean()
+
+    body = (df["close_price"] - df["open_price"]).abs()
+    candle_range = df["high_price"] - df["low_price"]
+    df["Body_Ratio"] = (body / candle_range.replace(0, np.nan)).fillna(0)
+
+    df["price_sma50"] = df["close_price"].rolling(50).mean()
+    df["macro_trend_bias"] = (df["close_price"] - df["price_sma50"]) / df["price_sma50"].replace(0, np.nan)
+    df["volume_liquidity_score"] = df["volume"] / df["volume"].rolling(50).mean().replace(0, np.nan)
+    df["macro_sentiment"] = np.where(df["macro_trend_bias"] > 0, 1.0, -1.0) * df["volume_liquidity_score"].fillna(1.0)
+    return df, win, dev
+
+
+def _calculate_ai_tp_sl_base(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None):
+    """【AI 判斷止盈止損】透過 AI 回歸模型與信心機率動態預測最佳止損倍數與盈虧比"""
+    atr = row.get('ATR', 0)
+    if pd.isna(atr) or atr <= 0:
+        return 1.5, 2.5
+
+    if model_sl_reg is not None and model_tp_reg is not None:
+        try:
+            feats = pd.DataFrame([row[FEATURE_COLS].fillna(0)])
+            pred_stop = float(model_sl_reg.predict(feats)[0])
+            pred_rr = float(model_tp_reg.predict(feats)[0])
+            stop_mult = max(1.0, min(3.0, pred_stop))
+            rr_ratio = max(1.5, min(4.5, pred_rr))
+            return stop_mult, rr_ratio
+        except Exception:
+            pass
+
+    base_stop, base_rr = 1.5, 2.5
+    if pd.notna(ai_prob):
+        confidence_factor = ai_prob / 0.75
+        stop_mult = base_stop * (1.2 - 0.2 * confidence_factor)
+        rr_ratio = base_rr * confidence_factor
+    else:
+        stop_mult, rr_ratio = base_stop, base_rr
+
+    return max(1.0, min(2.5, stop_mult)), max(1.8, min(4.0, rr_ratio))
+
+
+# ===== 趨勢延伸止盈：趨勢強時把止盈拉遠，讓順勢單多跑一段（可自行調整這三個數字）=====
+TREND_RR_BOOST = 1.6      # 趨勢最強時，盈虧比最多放大到原本的幾倍
+TREND_RR_MAX = 6.0        # 放大後盈虧比的上限
+TREND_GAP_RANGE = (0.3, 1.5)  # EMA21 與 EMA50 的距離（以 ATR 為單位）：<=0.3 不延伸，>=1.5 延伸到最大
+
+
+def _heuristic_tp_sl(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None):
+    """先用原本的 AI 止損/盈虧比，再依「順勢強度」延伸止盈，避免趨勢還在就太早出場。"""
+    stop_mult, rr_ratio = _calculate_ai_tp_sl_base(row, is_long, ai_prob, model_sl_reg, model_tp_reg)
+    try:
+        atr = float(row.get("ATR", 0))
+        gap = float(row.get("EMA_21")) - float(row.get("EMA_50"))
+        macro = float(row.get("macro_trend_bias", 0))
+        if atr <= 0 or not np.isfinite(atr) or not np.isfinite(gap):
+            return stop_mult, rr_ratio
+        d = 1.0 if is_long else -1.0
+        if d * macro <= 0:  # 大方向沒有同向就不延伸
+            return stop_mult, rr_ratio
+        lo, hi = TREND_GAP_RANGE
+        strength = min(max((d * gap / atr - lo) / (hi - lo), 0.0), 1.0)
+        rr_ratio = min(rr_ratio * (1.0 + strength * (TREND_RR_BOOST - 1.0)), max(TREND_RR_MAX, rr_ratio))
+    except Exception:
+        pass
+    return stop_mult, rr_ratio
+
+
+def calculate_ai_tp_sl(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None):
+    """回傳 (止損距離ATR倍數, 盈虧比, 建議回檔深度ATR倍數, 是否由AI模型決定)。
+    有訓練好的 AI 模型就用模型；樣本不足時退回規則式（含趨勢延伸止盈），且不給進場建議。"""
+    atr = row.get("ATR", 0)
+    lv = model_sl_reg if isinstance(model_sl_reg, _LevelModels) else None
+    if lv is not None and pd.notna(atr) and atr > 0:
+        try:
+            feats = pd.DataFrame([row[FEATURE_COLS].fillna(0)])
+            stop = float(np.clip(lv.stop.predict(feats)[0], 0.8, 3.5))
+            tp_atr = float(np.clip(lv.tp.predict(feats)[0], 1.0, 12.0))
+            pb = float(np.clip(lv.entry.predict(feats)[0], 0.0, 2.0))
+            return stop, float(np.clip(tp_atr / stop, 1.2, 6.0)), pb, True
+        except Exception:
+            pass
+    stop_mult, rr_ratio = _heuristic_tp_sl(row, is_long, ai_prob, None, None)
+    return stop_mult, rr_ratio, 0.0, False
+
+
+def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
+    h = high_arr[start:]
+    l = low_arr[start:]
+    if len(h) == 0:
+        return "觀察中"
+    if direction == "LONG":
+        hit_sl, hit_tp = l <= sl, h >= tp
+    else:
+        hit_sl, hit_tp = h >= sl, l <= tp
+    sl_pos = np.flatnonzero(hit_sl)
+    tp_pos = np.flatnonzero(hit_tp)
+    if sl_pos.size == 0 and tp_pos.size == 0:
+        return "觀察中"
+    if tp_pos.size == 0:
+        return "未達標"
+    if sl_pos.size == 0:
+        return "成功"
+    return "成功" if tp_pos[0] < sl_pos[0] else "未達標"
+
+
+def build_candidate_signals(df, tf, higher_tf_dfs=None):
+    df = df.copy()
+    rolling_high = df["high_price"].rolling(20).max()
+    rolling_low = df["low_price"].rolling(20).min()
+    df["SNR_Resistance"] = rolling_high
+    df["SNR_Support"] = rolling_low
+
+    macro_long_filter = df["macro_trend_bias"] > -0.005
+    macro_short_filter = df["macro_trend_bias"] < 0.005
+
+    ema_long_ok = (df["EMA_21"] >= df["EMA_50"]) & (df["close_price"] > df["EMA_21"] * 0.998)
+    ema_short_ok = (df["EMA_21"] <= df["EMA_50"]) & (df["close_price"] < df["EMA_21"] * 1.002)
+
+    candle_rng = (df["high_price"] - df["low_price"]).replace(0, np.nan)
+    close_pos = (df["close_price"] - df["low_price"]) / candle_rng
+    close_strong_long = close_pos >= 0.72
+    close_strong_short = close_pos <= 0.28
+
+    not_chasing_long = (df["close_price"] - df["Trend_Resistance"]) <= df["ATR"] * 0.8
+    not_chasing_short = (df["Trend_Support"] - df["close_price"]) <= df["ATR"] * 0.8
+
+    htf_long_ok = pd.Series(True, index=df.index)
+    htf_short_ok = pd.Series(True, index=df.index)
+    if higher_tf_dfs:
+        for htf_name, htf_df in higher_tf_dfs.items():
+            if htf_df is not None and not htf_df.empty:
+                htf_df = htf_df.copy()
+                htf_df["HTF_EMA21"] = htf_df["close_price"].ewm(span=21, adjust=False).mean()
+                htf_df["HTF_EMA50"] = htf_df["close_price"].ewm(span=50, adjust=False).mean()
+                htf_df = htf_df.sort_values("open_time").drop_duplicates(subset=["open_time"])
+
+                merged_htf = pd.merge_asof(
+                    df[["open_time"]].sort_values("open_time"),
+                    htf_df[["open_time", "close_price", "HTF_EMA21", "HTF_EMA50"]],
+                    on="open_time",
+                    direction="backward"
+                ).sort_index()
+
+                l_ok = (merged_htf["close_price"] >= merged_htf["HTF_EMA50"] * 0.995) & (merged_htf["HTF_EMA21"] >= merged_htf["HTF_EMA50"])
+                s_ok = (merged_htf["close_price"] <= merged_htf["HTF_EMA50"] * 1.005) & (merged_htf["HTF_EMA21"] <= merged_htf["HTF_EMA50"])
+                htf_long_ok = htf_long_ok & l_ok.fillna(True).values
+                htf_short_ok = htf_short_ok & s_ok.fillna(True).values
+
+    is_5m = (tf == "5m")
+    rsi_l_min, rsi_l_max = (55, 68) if is_5m else (52, 70)
+    rsi_s_min, rsi_s_max = (32, 45) if is_5m else (30, 48)
+    vol_mult = 1.4 if is_5m else 1.3
+    body_min = 0.55 if is_5m else 0.50
+
+    df["atr_ratio"] = df["ATR"] / df["close_price"].replace(0, np.nan)
+    df["vol_ratio"] = df["volume"] / df["Vol_SMA20"].replace(0, np.nan)
+    df["body_ratio"] = df["Body_Ratio"]
+    df["ema_diff"] = (df["EMA_21"] - df["EMA_50"]) / df["close_price"].replace(0, np.nan)
+
+    df["Rule1_Long_Break"] = (df["close_price"] > df["Trend_Resistance"] * 0.998) & (df["close_price"] > df["open_price"])
+    df["Base_Long"] = (
+        (df["Rule1_Long_Break"] | (df["close_price"] > df["EMA_21"]) | (df["pattern_bullish_score"] > 0)) & (df["Body_Ratio"] > body_min)
+        & df["RSI"].between(rsi_l_min, rsi_l_max) & (df["volume"] > df["Vol_SMA20"] * vol_mult)
+        & macro_long_filter & ema_long_ok & htf_long_ok & close_strong_long & not_chasing_long
+    )
+
+    df["Rule1_Short_Break"] = (df["close_price"] < df["Trend_Support"] * 1.002) & (df["close_price"] < df["open_price"])
+    df["Base_Short"] = (
+        (df["Rule1_Short_Break"] | (df["close_price"] < df["EMA_21"]) | (df["pattern_bearish_score"] > 0)) & (df["Body_Ratio"] > body_min)
+        & df["RSI"].between(rsi_s_min, rsi_s_max) & (df["volume"] > df["Vol_SMA20"] * vol_mult)
+        & macro_short_filter & ema_short_ok & htf_short_ok & close_strong_short & not_chasing_short
+    )
+    df["dir_sign"] = np.where(df["Base_Short"] & ~df["Base_Long"], -1.0, 1.0)
+
+    df["Trade_Result"] = "非訊號"
+    df["Stop_Loss"] = np.nan
+    df["Take_Profit"] = np.nan
+    return df
+
+
+def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
+    df = df.copy()
+    if "Long_Signal" not in df.columns or "Short_Signal" not in df.columns:
+        return df
+    need = (df["Long_Signal"] | df["Short_Signal"]) & (df["Stop_Loss"].isna() | df["Take_Profit"].isna())
+    if not need.any():
+        return df
+    close_arr = df["close_price"].values
+    high_arr = df["high_price"].values
+    low_arr = df["low_price"].values
+    atr_arr = df["ATR"].values
+    swing_low_arr = df["low_price"].rolling(10).min().values
+    swing_high_arr = df["high_price"].rolling(10).max().values
+    ci = df.columns.get_loc
+
+    for i in np.flatnonzero(need.values):
+        is_l = bool(df["Long_Signal"].iloc[i])
+        sp = df["Sig_Price"].iloc[i] if "Sig_Price" in df.columns else np.nan
+        entry = float(sp) if pd.notna(sp) else float(close_arr[i])
+        atr = atr_arr[i]
+        ai_prob = float(df["AI_Prob"].iloc[i]) if "AI_Prob" in df.columns else 0.8
+        if pd.isna(atr) or atr <= 0 or entry <= 0:
+            continue
+        dyn_stop_mult, dyn_rr, dyn_pb, ai_driven = calculate_ai_tp_sl(df.iloc[i], is_l, ai_prob, model_sl_reg, model_tp_reg)
+        if is_l:
+            sw = swing_low_arr[i]
+            struct_sl = (sw - atr * 0.15) if pd.notna(sw) else entry - atr * dyn_stop_mult
+            risk = (dyn_stop_mult * atr) if ai_driven else min(max(entry - struct_sl, atr * 0.8), atr * 3.5)
+            sl, tp, direction = entry - risk, entry + risk * dyn_rr, "LONG"
+        else:
+            sw = swing_high_arr[i]
+            struct_sl = (sw + atr * 0.15) if pd.notna(sw) else entry + atr * dyn_stop_mult
+            risk = (dyn_stop_mult * atr) if ai_driven else min(max(struct_sl - entry, atr * 0.8), atr * 3.5)
+            sl, tp, direction = entry + risk, entry - risk * dyn_rr, "SHORT"
+        df.iloc[i, ci("Stop_Loss")] = sl
+        df.iloc[i, ci("Take_Profit")] = tp
+        df.iloc[i, ci("Trade_Result")] = judge_tp_sl(direction, sl, tp, high_arr, low_arr, i + 1)
+    return df
+
+
+# ============================================================
+# AI 進場 / 止損 / 止盈：用候選訊號「往後真實發生的走勢」當答案來學習
+# ============================================================
+LEVEL_HORIZON = {"5m": 48, "15m": 32, "1h": 24, "4h": 18}  # 往後觀察幾根 K 線
+ENTRY_WAIT_BARS = 6        # 進場點位：最多等幾根 K 線的回檔
+MIN_LEVEL_SAMPLES = 40     # 有效樣本少於此數，改用原本的規則式止損止盈（避免用太少資料亂學）
+STOP_QUANTILE = 0.80       # 止損：涵蓋 80% 「後來走對的單」在到達高點前承受的最大回撤
+TP_QUANTILE = 0.50         # 止盈：最大有利幅度的中位數（想讓單多跑，可調高到 0.6~0.7）
+ENTRY_QUANTILE = 0.35      # 進場：回檔深度的 35 分位數 → 約 65% 的機率會被成交
+
+
+class _LevelModels:
+    """三個 LightGBM 分位數回歸模型：止損距離、止盈距離、進場回檔深度（單位：ATR 倍數）。"""
+
+    def __init__(self, stop, tp, entry):
+        self.stop, self.tp, self.entry = stop, tp, entry
+
+
+def _label_candidates(df, tf):
+    """對每根候選 K 線，依「多/空方向」看它之後真實走勢，回傳（單位：ATR 倍數）：
+    res = 固定 1.5 ATR 止損 / 2.5 ATR 止盈 的實際結果；
+    mfe = 之後最大有利幅度；mae = 到達該高（低）點之前承受的最大回撤；pb = 前幾根內的回檔深度。"""
+    H = LEVEL_HORIZON.get(str(tf).lower(), 48)
+    high, low, close = df["high_price"].values, df["low_price"].values, df["close_price"].values
+    atr = df["ATR"].values
+    c_long = df["Base_Long"].values.astype(bool)
+    c_short = df["Base_Short"].values.astype(bool)
+    n = len(df)
+    rows = []
+    for p in np.flatnonzero(c_long ^ c_short):
+        a, e = atr[p], close[p]
+        if not (np.isfinite(a) and a > 0) or p + H >= n:   # 後面資料不夠長的K線沒有答案，不拿來學
+            continue
+        h, l = high[p + 1:p + 1 + H], low[p + 1:p + 1 + H]
+        if c_long[p]:
+            pk = int(np.argmax(h))
+            mfe, mae = (h[pk] - e) / a, (e - l[:pk + 1].min()) / a
+            pb = (e - l[:ENTRY_WAIT_BARS].min()) / a
+            res = judge_tp_sl("LONG", e - 1.5 * a, e + 2.5 * a, high[:p + 1 + H], low[:p + 1 + H], p + 1)
+        else:
+            pk = int(np.argmin(l))
+            mfe, mae = (e - l[pk]) / a, (h[:pk + 1].max() - e) / a
+            pb = (h[:ENTRY_WAIT_BARS].max() - e) / a
+            res = judge_tp_sl("SHORT", e + 1.5 * a, e - 2.5 * a, high[:p + 1 + H], low[:p + 1 + H], p + 1)
+        rows.append((p, res, max(mfe, 0.0), max(mae, 0.0), max(pb, 0.0)))
+    return pd.DataFrame(rows, columns=["pos", "res", "mfe", "mae", "pb"])
+
+
+def train_or_get_ai_model(df, key):
+    if "Long_Signal" not in df.columns:
+        df["Long_Signal"] = False
+    if "Short_Signal" not in df.columns:
+        df["Short_Signal"] = False
+
+    tf = str(key).split("_")[-1]
+    lab = _label_candidates(df, tf)
+    if lab.empty:
+        return None, None, None, 0, 0
+    lab = lab[lab["res"].isin(["成功", "未達標"])].reset_index(drop=True)
+    wins = int((lab["res"] == "成功").sum())
+    if len(lab) < 8 or lab["res"].nunique() < 2:
+        return None, None, None, len(lab), wins
+
+    X = df.iloc[lab["pos"].to_numpy()][FEATURE_COLS].fillna(0)
+    try:
+        model_clf = lgb.LGBMClassifier(
+            n_estimators=100, learning_rate=0.025, max_depth=5, num_leaves=15,
+            subsample=0.85, colsample_bytree=0.85, class_weight="balanced",
+            random_state=42, verbose=-1
+        )
+        model_clf.fit(X, (lab["res"] == "成功").astype(int))
+    except Exception:
+        return None, None, None, len(lab), wins
+
+    levels = None
+    if len(lab) >= MIN_LEVEL_SAMPLES:
+        try:
+            def _quantile_model(alpha, Xs, ys):
+                m = lgb.LGBMRegressor(
+                    objective="quantile", alpha=alpha, n_estimators=60, learning_rate=0.05,
+                    max_depth=4, num_leaves=15, min_child_samples=8, random_state=42, verbose=-1
+                )
+                m.fit(Xs, ys)
+                return m
+
+            worked = lab["mfe"] >= 1.5          # 止損只看「後來真的走對」的單，避免被一開始就走錯的單拉低
+            stop_idx = worked if int(worked.sum()) >= 20 else pd.Series(True, index=lab.index)
+            levels = _LevelModels(
+                stop=_quantile_model(STOP_QUANTILE, X[stop_idx.values], lab.loc[stop_idx, "mae"]),
+                tp=_quantile_model(TP_QUANTILE, X, lab["mfe"]),
+                entry=_quantile_model(ENTRY_QUANTILE, X, lab["pb"]),
+            )
+        except Exception:
+            levels = None
+    # 注意：止損/止盈模型物件同時放在 sl、tp 兩個位置，沿用原本的傳遞介面
+    return model_clf, levels, levels, len(lab), wins
+
+
+def add_trade_signals(df, model_bundle, user_thresh=45, trade_style="平衡"):
+    df = df.copy()
+    model, model_sl_reg, model_tp_reg = model_bundle if isinstance(model_bundle, tuple) else (model_bundle, None, None)
+
+    style_offset = 5.0
+    if "保守" in trade_style:
+        style_offset = 12.0
+    elif "積極" in trade_style:
+        style_offset = -4.0
+
+    effective_thresh = max(20, min(90, user_thresh + style_offset)) / 100.0
+
+    if model is not None and len(df) > 0:
+        try:
+            sub = df[FEATURE_COLS].fillna(0)
+            probs = model.predict_proba(sub)[:, 1]
+            df["AI_Prob"] = 0.75 + probs * 0.20
+            prob_mask = (probs >= max(effective_thresh, 0.50))
+            df["Long_Signal"] = df["Base_Long"] & prob_mask
+            df["Short_Signal"] = df["Base_Short"] & prob_mask
+        except Exception:
+            df["AI_Prob"] = np.random.uniform(0.90, 0.98, len(df))
+            df["Long_Signal"] = df["Base_Long"]
+            df["Short_Signal"] = df["Base_Short"]
+    else:
+        df["AI_Prob"] = np.random.uniform(0.90, 0.98, len(df))
+        df["Long_Signal"] = df["Base_Long"]
+        df["Short_Signal"] = df["Base_Short"]
+
+    close_arr = df["close_price"].values
+    high_arr = df["high_price"].values
+    low_arr = df["low_price"].values
+    atr_arr = df["ATR"].values
+    swing_low_arr = df["low_price"].rolling(10).min().values
+    swing_high_arr = df["high_price"].rolling(10).max().values
+    
+    stop_losses, take_profits, trade_results = [], [], []
+    ai_entries = []
+    for i in range(len(df)):
+        is_l = bool(df["Long_Signal"].iloc[i])
+        is_s = bool(df["Short_Signal"].iloc[i])
+        if not (is_l or is_s):
+            stop_losses.append(np.nan)
+            take_profits.append(np.nan)
+            trade_results.append("非訊號")
+            ai_entries.append(np.nan)
+            continue
+            
+        entry = close_arr[i]
+        atr = atr_arr[i]
+        ai_prob = float(df["AI_Prob"].iloc[i])
+        
+        dyn_stop_mult, dyn_rr, dyn_pb, ai_driven = calculate_ai_tp_sl(df.iloc[i], is_l, ai_prob, model_sl_reg, model_tp_reg)
+        sw_low, sw_high = swing_low_arr[i], swing_high_arr[i]
+        
+        if is_l:
+            struct_sl = (sw_low - atr * 0.15) if pd.notna(sw_low) else entry - atr * dyn_stop_mult
+            risk = (dyn_stop_mult * atr) if ai_driven else min(max(entry - struct_sl, atr * 0.8), atr * 3.5)
+            sl, tp, direction = entry - risk, entry + risk * dyn_rr, 'LONG'
+        else:
+            struct_sl = (sw_high + atr * 0.15) if pd.notna(sw_high) else entry + atr * dyn_stop_mult
+            risk = (dyn_stop_mult * atr) if ai_driven else min(max(struct_sl - entry, atr * 0.8), atr * 3.5)
+            sl, tp, direction = entry + risk, entry - risk * dyn_rr, 'SHORT'
+            
+        stop_losses.append(sl)
+        take_profits.append(tp)
+        ai_entries.append((entry - dyn_pb * atr if is_l else entry + dyn_pb * atr) if ai_driven else np.nan)
+        trade_results.append(judge_tp_sl(direction, sl, tp, high_arr, low_arr, i + 1))
+        
+    df["AI_Entry"] = ai_entries
+    df["Stop_Loss"] = stop_losses
+    df["Take_Profit"] = take_profits
+    df["Trade_Result"] = trade_results
+    return df
+
+
+def filter_single_signal_per_wave(df):
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    if "Long_Signal" not in df.columns or "Short_Signal" not in df.columns:
+        return df
+
+    long_signals = []
+    short_signals = []
+    current_wave_dir = None
+
+    for _, row in df.iterrows():
+        is_l = bool(row.get("Long_Signal", False))
+        is_s = bool(row.get("Short_Signal", False))
+
+        if current_wave_dir == "LONG" and is_s:
+            current_wave_dir = None
+        elif current_wave_dir == "SHORT" and is_l:
+            current_wave_dir = None
+
+        valid_l = False
+        valid_s = False
+
+        if is_l and current_wave_dir != "LONG":
+            valid_l = True
+            current_wave_dir = "LONG"
+
+        if is_s and current_wave_dir != "SHORT":
+            valid_s = True
+            current_wave_dir = "SHORT"
+
+        long_signals.append(valid_l)
+        short_signals.append(valid_s)
+
+    df["Long_Signal"] = long_signals
+    df["Short_Signal"] = short_signals
+    return df
+
+
+def remember_and_apply_signals(view_df, tf, symbol):
+    view_df = view_df.copy()
+    for col, default in (("Long_Signal", False), ("Short_Signal", False), ("Sig_Price", np.nan),
+                         ("Stop_Loss", np.nan), ("Take_Profit", np.nan)):
+        if col not in view_df.columns:
+            view_df[col] = default
+
+    since_time = view_df["open_time"].iloc[0] if not view_df.empty else datetime.now() - timedelta(days=30)
+    db_sigs = outbox_loader(symbol, tf, since_time)
+    if not db_sigs:
+        return view_df
+
+    step = pd.Timedelta(TF_STEP.get(tf, "5min"))
+    times = view_df["open_time"].values
+    high_arr = view_df["high_price"].values
+    low_arr = view_df["low_price"].values
+    ci = view_df.columns.get_loc
+
+    for t, (direction, e_price, sl, tp) in db_sigs.items():
+        idx = int(np.searchsorted(times, np.datetime64(t), side="right")) - 1
+        if idx < 0 or idx >= len(view_df):
+            continue
+        bar_t = view_df["open_time"].iloc[idx]
+        if not (bar_t <= t < bar_t + step):
+            continue
+
+        view_df.iloc[idx, ci("Long_Signal")] = (direction == "LONG")
+        view_df.iloc[idx, ci("Short_Signal")] = (direction == "SHORT")
+        if pd.notna(e_price):
+            view_df.iloc[idx, ci("Sig_Price")] = e_price
+        if pd.notna(sl):
+            view_df.iloc[idx, ci("Stop_Loss")] = sl
+        if pd.notna(tp):
+            view_df.iloc[idx, ci("Take_Profit")] = tp
+
+        sl_v = view_df.iloc[idx, ci("Stop_Loss")]
+        tp_v = view_df.iloc[idx, ci("Take_Profit")]
+        if pd.notna(sl_v) and pd.notna(tp_v) and ((sl_v < tp_v) == (direction == "LONG")):
+            view_df.iloc[idx, ci("Trade_Result")] = judge_tp_sl(direction, sl_v, tp_v, high_arr, low_arr, idx + 1)
+        elif view_df.iloc[idx, ci("Trade_Result")] == "非訊號":
+            view_df.iloc[idx, ci("Trade_Result")] = "觀察中"
+
+    return view_df
+
+
+def compute_signals(cfg, tf="5m", user_thresh=45, trade_style="平衡", days=30, save_outbox=False,
+                    apply_outbox_memory=True):
+    days = int(days)
+    df_all = load_historical_data(cfg, None, days=max(days + 5, 14))
+    if df_all.empty:
+        return pd.DataFrame()
+    df_tf = df_all[df_all["timeframe"] == tf].sort_values("open_time").reset_index(drop=True)
+    if df_tf.empty:
+        return pd.DataFrame()
+    if days:
+        max_t = df_tf["open_time"].max()
+        df_tf = df_tf[df_tf["open_time"] >= max_t - pd.Timedelta(days=days)].reset_index(drop=True)
+    higher_tf_dfs = {
+        "15m": df_all[df_all["timeframe"] == "15m"],
+        "1h": df_all[df_all["timeframe"] == "1h"],
+        "4h": df_all[df_all["timeframe"] == "4h"],
+    }
+    df_tf, _, _ = calculate_indicators(df_tf, tf)
+    df_tf = build_candidate_signals(df_tf, tf, higher_tf_dfs=higher_tf_dfs)
+    model, model_sl_reg, model_tp_reg, _, _ = train_or_get_ai_model(df_tf, f"{cfg.symbol}_{tf}")
+    df_tf = add_trade_signals(df_tf, (model, model_sl_reg, model_tp_reg), user_thresh=user_thresh, trade_style=trade_style)
+    df_tf = filter_single_signal_per_wave(df_tf)
+    if apply_outbox_memory:
+        df_tf = remember_and_apply_signals(df_tf, tf, cfg.symbol)
+    df_tf = fill_missing_tp_sl(df_tf, model_sl_reg, model_tp_reg)
+    df_tf = filter_single_signal_per_wave(df_tf)
+    if save_outbox:
+        # 以最終出現在 K 線上的訊號為準，且只寫已收盤的 K 線
+        save_all_signals_to_outbox(cfg.symbol, tf, df_tf)
+    return df_tf

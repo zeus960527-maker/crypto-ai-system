@@ -1,0 +1,21 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: crypto-backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HEALTH_HOST: 0.0.0.0        # 容器內監聽所有介面；對外是否開放由下面的 ports 決定
+    ports:
+      - "127.0.0.1:8080:8080"     # 只開本機；要給 UptimeRobot 用再改成 "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5).status == 200 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }

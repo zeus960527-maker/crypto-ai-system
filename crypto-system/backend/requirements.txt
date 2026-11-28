@@ -1,0 +1,9 @@
+ccxt>=4.3
+psycopg2-binary>=2.9
+SQLAlchemy>=2.0
+pandas>=2.0
+numpy>=1.26
+lightgbm>=4.0
+cryptography>=42
+requests>=2.31
+python-dotenv>=1.0

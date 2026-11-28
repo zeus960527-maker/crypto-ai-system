@@ -23,13 +23,3 @@ ENV PYTHONPATH=/app
 
 # 啟動後端主程式
 CMD ["python", "backend/main.py"]
-```[cite: 1]
-
----
-
-### 步驟二：清除 Google Cloud Run 中的「來源根目錄」設定
-因為 Dockerfile 已經移到了整包專案的最外層，Cloud Build 就能直接在根目錄找到它：
-1. 回到 Google Cloud Run 建立服務的設定頁面。
-2. 找到 **來源儲存庫的根目錄 (Directory)** 這個欄位。
-3. **請將該欄位完全清空（保持空白）**，不要填寫任何文字。
-4. 點擊建立或儲存，就能順利通過編譯並完成部署[cite: 1]。

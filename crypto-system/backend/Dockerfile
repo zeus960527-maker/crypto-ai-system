@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 TZ=Asia/Taipei
 
-# 安裝必要的執行環境與系統相依套件
+# lightgbm 需要 libgomp
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     tzdata \
@@ -10,16 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# 複製後端的 requirements.txt 並安裝
-COPY crypto-system/backend/requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# 複製共用模組與後端程式碼
-COPY crypto-system/common/ common/
-COPY crypto-system/backend/ backend/
+COPY common/ common/
+COPY backend/ backend/
 
 ENV PYTHONPATH=/app
 
-# 啟動後端主程式
-CMD ["python", "main.py"]
+CMD ["python", "backend/main.py"]

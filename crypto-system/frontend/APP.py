@@ -773,7 +773,7 @@ def render_settings_popover(user):
                 "每次下單使用金額 (USDT)",
                 min_value=1.0,
                 max_value=max(max_bal_limit, curr_fund_amount, 1.0),
-                value=min(curr_fund_amount, max_bal_limit),
+                value=max(1.0, min(curr_fund_amount, max_bal_limit)),
                 step=10.0,
                 help="每次開倉使用的本金金額 (USDT)，系統將自動以您的帳戶可用餘額為上限。"
             )

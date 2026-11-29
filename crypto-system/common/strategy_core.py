@@ -509,25 +509,39 @@ def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
 
 
 def build_candidate_signals(df, tf, higher_tf_dfs=None):
+    """改為偏「提前進場」邏輯：在突破大陽線出現前，於通道上緣附近、均線多頭排列、
+    量能轉強、RSI 健康時就給候選訊號，而不是等大陽線確認後才進。
+    """
     df = df.copy()
     rolling_high = df["high_price"].rolling(20).max()
     rolling_low = df["low_price"].rolling(20).min()
     df["SNR_Resistance"] = rolling_high
     df["SNR_Support"] = rolling_low
 
-    macro_long_filter = df["macro_trend_bias"] > -0.005
-    macro_short_filter = df["macro_trend_bias"] < 0.005
+    macro_long_filter = df["macro_trend_bias"] > -0.008
+    macro_short_filter = df["macro_trend_bias"] < 0.008
 
-    ema_long_ok = (df["EMA_21"] >= df["EMA_50"]) & (df["close_price"] > df["EMA_21"] * 0.998)
-    ema_short_ok = (df["EMA_21"] <= df["EMA_50"]) & (df["close_price"] < df["EMA_21"] * 1.002)
+    # 均線多頭/空頭排列（允許價格稍微回測 EMA21）
+    ema_long_ok = (df["EMA_21"] >= df["EMA_50"]) & (df["close_price"] > df["EMA_21"] * 0.992)
+    ema_short_ok = (df["EMA_21"] <= df["EMA_50"]) & (df["close_price"] < df["EMA_21"] * 1.008)
 
     candle_rng = (df["high_price"] - df["low_price"]).replace(0, np.nan)
     close_pos = (df["close_price"] - df["low_price"]) / candle_rng
-    close_strong_long = close_pos >= 0.72
-    close_strong_short = close_pos <= 0.28
+    # 放寬收盤位置要求，提前進場不需要太強勢收盤
+    close_strong_long = close_pos >= 0.55
+    close_strong_short = close_pos <= 0.45
 
-    not_chasing_long = (df["close_price"] - df["Trend_Resistance"]) <= df["ATR"] * 0.8
-    not_chasing_short = (df["Trend_Support"] - df["close_price"]) <= df["ATR"] * 0.8
+    # 距離通道的計算（用於「接近上軌」與「不追高」）
+    dist_to_res = df["close_price"] - df["Trend_Resistance"]
+    dist_to_sup = df["Trend_Support"] - df["close_price"]
+
+    # 提前進場：價格在通道上軌下方 1.3 ATR 內（接近但尚未大幅突破）
+    approaching_resistance = (dist_to_res >= -df["ATR"] * 1.3) & (dist_to_res <= df["ATR"] * 0.35)
+    approaching_support = (dist_to_sup >= -df["ATR"] * 1.3) & (dist_to_sup <= df["ATR"] * 0.35)
+
+    # 不追高：即使已經小突破，只要不超過 1.1 ATR 仍可接受（比原本 0.8 寬鬆）
+    not_chasing_long = dist_to_res <= df["ATR"] * 1.1
+    not_chasing_short = dist_to_sup <= df["ATR"] * 1.1
 
     htf_long_ok = pd.Series(True, index=df.index)
     htf_short_ok = pd.Series(True, index=df.index)
@@ -546,34 +560,72 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
                     direction="backward"
                 ).sort_index()
 
-                l_ok = (merged_htf["close_price"] >= merged_htf["HTF_EMA50"] * 0.995) & (merged_htf["HTF_EMA21"] >= merged_htf["HTF_EMA50"])
-                s_ok = (merged_htf["close_price"] <= merged_htf["HTF_EMA50"] * 1.005) & (merged_htf["HTF_EMA21"] <= merged_htf["HTF_EMA50"])
+                l_ok = (merged_htf["close_price"] >= merged_htf["HTF_EMA50"] * 0.993) & (merged_htf["HTF_EMA21"] >= merged_htf["HTF_EMA50"])
+                s_ok = (merged_htf["close_price"] <= merged_htf["HTF_EMA50"] * 1.007) & (merged_htf["HTF_EMA21"] <= merged_htf["HTF_EMA50"])
                 htf_long_ok = htf_long_ok & l_ok.fillna(True).values
                 htf_short_ok = htf_short_ok & s_ok.fillna(True).values
 
     is_5m = (tf == "5m")
-    rsi_l_min, rsi_l_max = (55, 68) if is_5m else (52, 70)
-    rsi_s_min, rsi_s_max = (32, 45) if is_5m else (30, 48)
-    vol_mult = 1.4 if is_5m else 1.3
-    body_min = 0.55 if is_5m else 0.50
+    # RSI 區間下修，讓行情還在累積階段就能進場
+    rsi_l_min, rsi_l_max = (48, 72) if is_5m else (45, 75)
+    rsi_s_min, rsi_s_max = (28, 52) if is_5m else (25, 55)
+    # 量能與實體門檻稍微降低，提早捕捉
+    vol_mult = 1.15 if is_5m else 1.10
+    body_min = 0.38 if is_5m else 0.35
 
     df["atr_ratio"] = df["ATR"] / df["close_price"].replace(0, np.nan)
     df["vol_ratio"] = df["volume"] / df["Vol_SMA20"].replace(0, np.nan)
     df["body_ratio"] = df["Body_Ratio"]
     df["ema_diff"] = (df["EMA_21"] - df["EMA_50"]) / df["close_price"].replace(0, np.nan)
 
+    # 突破確認（保留，但權重下降）
     df["Rule1_Long_Break"] = (df["close_price"] > df["Trend_Resistance"] * 0.998) & (df["close_price"] > df["open_price"])
-    df["Base_Long"] = (
-        (df["Rule1_Long_Break"] | (df["close_price"] > df["EMA_21"]) | (df["pattern_bullish_score"] > 0)) & (df["Body_Ratio"] > body_min)
-        & df["RSI"].between(rsi_l_min, rsi_l_max) & (df["volume"] > df["Vol_SMA20"] * vol_mult)
-        & macro_long_filter & ema_long_ok & htf_long_ok & close_strong_long & not_chasing_long
+    df["Rule1_Short_Break"] = (df["close_price"] < df["Trend_Support"] * 1.002) & (df["close_price"] < df["open_price"])
+
+    # 提前進場核心條件：接近通道上軌 + 多頭結構，或已有型態/站上均線
+    pre_break_long = (
+        approaching_resistance
+        & (df["close_price"] > df["EMA_21"])
+        & (df["volume"] > df["Vol_SMA20"] * 0.95)          # 量能開始轉強即可
+    )
+    pre_break_short = (
+        approaching_support
+        & (df["close_price"] < df["EMA_21"])
+        & (df["volume"] > df["Vol_SMA20"] * 0.95)
     )
 
-    df["Rule1_Short_Break"] = (df["close_price"] < df["Trend_Support"] * 1.002) & (df["close_price"] < df["open_price"])
+    df["Base_Long"] = (
+        (
+            pre_break_long
+            | df["Rule1_Long_Break"]
+            | (df["close_price"] > df["EMA_21"])
+            | (df["pattern_bullish_score"] > 0)
+        )
+        & (df["Body_Ratio"] > body_min)
+        & df["RSI"].between(rsi_l_min, rsi_l_max)
+        & (df["volume"] > df["Vol_SMA20"] * vol_mult)
+        & macro_long_filter
+        & ema_long_ok
+        & htf_long_ok
+        & close_strong_long
+        & not_chasing_long
+    )
+
     df["Base_Short"] = (
-        (df["Rule1_Short_Break"] | (df["close_price"] < df["EMA_21"]) | (df["pattern_bearish_score"] > 0)) & (df["Body_Ratio"] > body_min)
-        & df["RSI"].between(rsi_s_min, rsi_s_max) & (df["volume"] > df["Vol_SMA20"] * vol_mult)
-        & macro_short_filter & ema_short_ok & htf_short_ok & close_strong_short & not_chasing_short
+        (
+            pre_break_short
+            | df["Rule1_Short_Break"]
+            | (df["close_price"] < df["EMA_21"])
+            | (df["pattern_bearish_score"] > 0)
+        )
+        & (df["Body_Ratio"] > body_min)
+        & df["RSI"].between(rsi_s_min, rsi_s_max)
+        & (df["volume"] > df["Vol_SMA20"] * vol_mult)
+        & macro_short_filter
+        & ema_short_ok
+        & htf_short_ok
+        & close_strong_short
+        & not_chasing_short
     )
     df["dir_sign"] = np.where(df["Base_Short"] & ~df["Base_Long"], -1.0, 1.0)
 

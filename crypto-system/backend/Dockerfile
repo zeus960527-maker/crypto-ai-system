@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # 複製後端的 requirements.txt 並安裝
@@ -21,4 +22,4 @@ COPY crypto-system/backend/ backend/
 ENV PYTHONPATH=/app
 
 # 啟動後端主程式
-CMD ["python", "backend/main.py"]
+CMD ["python", "main.py"]

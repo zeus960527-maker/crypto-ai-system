@@ -43,14 +43,15 @@ FEATURE_COLS = ["RSI", "vol_ratio", "body_ratio", "atr_ratio", "ema_diff", "macr
 # ===== 大小波動設定（可自行調整）=====
 WAVE_SMALL = "小波動"
 WAVE_LARGE = "大波動"
-BIG_WAVE_STRENGTH = 0.60   # 趨勢強度 >= 此值 → 大波動；低於 → 小波動（越低大波動越多）
+BIG_WAVE_STRENGTH = 0.55   # 趨勢強度 >= 此值 → 大波動；略降讓更多單被歸為大波動、享受更遠止盈
 LARGE_HORIZON_MULT = 2     # 大波動的觀察期 = 小波動的幾倍
 # 學習用的固定止損/止盈（ATR 倍數）：用來判斷該候選單「成功/未達標」，訓練 AI 過濾器
-WAVE_LABEL_RES = {WAVE_SMALL: (1.2, 2.0), WAVE_LARGE: (2.0, 5.0)}
+WAVE_LABEL_RES = {WAVE_SMALL: (1.1, 2.4), WAVE_LARGE: (1.8, 6.0)}
 # 各波動大小的 AI 輸出範圍：stop=止損(ATR倍)、tp=止盈距離(ATR倍)、rr=盈虧比、pb=進場回檔(ATR倍)
+# 調整：止損上限略降（更貼近結構）、止盈與 RR 上限提高（更積極止盈）
 WAVE_CLIP = {
-    WAVE_SMALL: {"stop": (0.8, 2.0), "tp": (1.0, 4.0), "rr": (1.2, 3.0), "pb": (0.0, 1.5)},
-    WAVE_LARGE: {"stop": (1.5, 3.5), "tp": (3.0, 12.0), "rr": (1.8, 6.0), "pb": (0.0, 3.0)},
+    WAVE_SMALL: {"stop": (0.7, 1.8), "tp": (1.2, 5.0), "rr": (1.4, 3.5), "pb": (0.0, 1.5)},
+    WAVE_LARGE: {"stop": (1.2, 3.0), "tp": (3.5, 14.0), "rr": (2.0, 7.0), "pb": (0.0, 3.0)},
 }
 
 # 只有「已收盤」的 K 線上的訊號才允許寫入資料庫（避免未收盤K線的訊號跳出後又消失，卻已被永久記錄）
@@ -408,37 +409,39 @@ def _row_features(row):
 
 
 def _calculate_ai_tp_sl_base(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None):
-    """【AI 判斷止盈止損】透過 AI 回歸模型與信心機率動態預測最佳止損倍數與盈虧比"""
+    """【AI 判斷止盈止損】透過 AI 回歸模型與信心機率動態預測最佳止損倍數與盈虧比
+    調整：基礎 RR 提高、信心越高止損越緊、止盈更積極。"""
     atr = row.get('ATR', 0)
     if pd.isna(atr) or atr <= 0:
-        return 1.5, 2.5
+        return 1.3, 2.8
 
     if model_sl_reg is not None and model_tp_reg is not None:
         try:
             feats = _row_features(row)
             pred_stop = float(model_sl_reg.predict(feats)[0])
             pred_rr = float(model_tp_reg.predict(feats)[0])
-            stop_mult = max(1.0, min(3.0, pred_stop))
-            rr_ratio = max(1.5, min(4.5, pred_rr))
+            stop_mult = max(0.9, min(2.8, pred_stop))
+            rr_ratio = max(1.6, min(5.5, pred_rr))
             return stop_mult, rr_ratio
         except Exception:
             pass
 
-    base_stop, base_rr = 1.5, 2.5
+    base_stop, base_rr = 1.3, 2.8
     if pd.notna(ai_prob):
         confidence_factor = ai_prob / 0.75
-        stop_mult = base_stop * (1.2 - 0.2 * confidence_factor)
-        rr_ratio = base_rr * confidence_factor
+        # 信心高 → 止損更緊、RR 更高
+        stop_mult = base_stop * (1.15 - 0.25 * confidence_factor)
+        rr_ratio = base_rr * (0.9 + 0.35 * confidence_factor)
     else:
         stop_mult, rr_ratio = base_stop, base_rr
 
-    return max(1.0, min(2.5, stop_mult)), max(1.8, min(4.0, rr_ratio))
+    return max(0.9, min(2.2, stop_mult)), max(1.8, min(5.0, rr_ratio))
 
 
 # ===== 趨勢延伸止盈：趨勢強時把止盈拉遠，讓順勢單多跑一段（可自行調整這三個數字）=====
-TREND_RR_BOOST = 1.6      # 趨勢最強時，盈虧比最多放大到原本的幾倍
-TREND_RR_MAX = 6.0        # 放大後盈虧比的上限
-TREND_GAP_RANGE = (0.3, 1.5)  # EMA21 與 EMA50 的距離（以 ATR 為單位）：<=0.3 不延伸，>=1.5 延伸到最大
+TREND_RR_BOOST = 2.0      # 趨勢最強時，盈虧比最多放大到原本的幾倍（更積極）
+TREND_RR_MAX = 8.0        # 放大後盈虧比的上限
+TREND_GAP_RANGE = (0.25, 1.4)  # EMA21 與 EMA50 的距離（以 ATR 為單位）：<=0.25 不延伸，>=1.4 延伸到最大
 
 
 def _heuristic_tp_sl(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None):
@@ -458,7 +461,7 @@ def _heuristic_tp_sl(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=None
         pass
     clip = WAVE_CLIP.get(wave, WAVE_CLIP[WAVE_SMALL])
     if wave == WAVE_LARGE:
-        rr_ratio = max(rr_ratio, 3.0)   # 大波段至少要有 3 倍盈虧比才有意義
+        rr_ratio = max(rr_ratio, 3.5)   # 大波段至少要有 3.5 倍盈虧比才有意義（更積極）
     stop_mult = float(np.clip(stop_mult, *clip["stop"]))
     rr_ratio = float(np.clip(rr_ratio, *clip["rr"]))
     return stop_mult, rr_ratio
@@ -672,19 +675,31 @@ def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
         dyn_stop_mult, dyn_rr, dyn_pb, ai_driven = calculate_ai_tp_sl(df.iloc[i], is_l, ai_prob, model_sl_reg, model_tp_reg)
         if is_l:
             sw = swing_low_arr[i]
-            struct_sl = (sw - atr * 0.15) if pd.notna(sw) else entry - atr * dyn_stop_mult
-            risk = (dyn_stop_mult * atr) if ai_driven else min(max(entry - struct_sl, atr * 0.8), atr * 3.5)
+            # 結構止損：最近 swing low 再往下只留一點點緩衝（0.08 ATR），更貼近結構
+            struct_sl = (sw - atr * 0.08) if pd.notna(sw) else entry - atr * dyn_stop_mult
+            struct_risk = entry - struct_sl
+            ai_risk = dyn_stop_mult * atr
+            if ai_driven:
+                # AI 有模型時：取「結構風險」與「AI 風險」的較小者（更貼近結構），但至少 0.7 ATR
+                risk = max(min(struct_risk, ai_risk), atr * 0.7)
+            else:
+                # 無 AI 時優先用結構，並限制在合理範圍
+                risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
             sl, tp, direction = entry - risk, entry + risk * dyn_rr, "LONG"
         else:
             sw = swing_high_arr[i]
-            struct_sl = (sw + atr * 0.15) if pd.notna(sw) else entry + atr * dyn_stop_mult
-            risk = (dyn_stop_mult * atr) if ai_driven else min(max(struct_sl - entry, atr * 0.8), atr * 3.5)
+            struct_sl = (sw + atr * 0.08) if pd.notna(sw) else entry + atr * dyn_stop_mult
+            struct_risk = struct_sl - entry
+            ai_risk = dyn_stop_mult * atr
+            if ai_driven:
+                risk = max(min(struct_risk, ai_risk), atr * 0.7)
+            else:
+                risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
             sl, tp, direction = entry + risk, entry - risk * dyn_rr, "SHORT"
         df.iloc[i, ci("Stop_Loss")] = sl
         df.iloc[i, ci("Take_Profit")] = tp
         df.iloc[i, ci("Trade_Result")] = judge_tp_sl(direction, sl, tp, high_arr, low_arr, i + 1)
     return df
-
 
 # ============================================================
 # AI 進場 / 止損 / 止盈：用候選訊號「往後真實發生的走勢」當答案來學習
@@ -693,11 +708,10 @@ def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
 LEVEL_HORIZON = {"5m": 48, "15m": 32, "1h": 24, "4h": 18}  # 小波動：往後觀察幾根 K 線（大波動 × LARGE_HORIZON_MULT）
 ENTRY_WAIT_BARS = 6        # 進場點位：最多等幾根 K 線的回檔
 MIN_LEVEL_SAMPLES = 40     # 該波動大小的有效樣本少於此數，改用規則式止損止盈（避免用太少資料亂學）
-STOP_QUANTILE = 0.80       # 止損：涵蓋 80% 「後來走對的單」在到達高點前承受的最大回撤
-TP_QUANTILE = {WAVE_SMALL: 0.50, WAVE_LARGE: 0.50}   # 止盈：最大有利幅度的分位數（想讓單多跑，可調高到 0.6~0.7）
+STOP_QUANTILE = 0.70       # 止損：改為 70 分位，讓止損更貼近實際結構回撤（原本 0.80 偏寬）
+TP_QUANTILE = {WAVE_SMALL: 0.60, WAVE_LARGE: 0.65}   # 止盈：提高分位數，讓止盈更積極、單子多跑
 ENTRY_QUANTILE = 0.35      # 進場：回檔深度的 35 分位數 → 約 65% 的機率會被成交
 WORKED_MFE = {WAVE_SMALL: 1.0, WAVE_LARGE: 2.5}      # 「後來真的走對」的門檻（最大有利幅度，ATR 倍數）
-
 
 class _LevelModels:
     """LightGBM 分位數回歸模型：by_size[波動大小] = (止損距離, 止盈距離, 進場回檔深度)，單位皆為 ATR 倍數。"""

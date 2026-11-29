@@ -105,7 +105,7 @@ def get_base64_image(filename):
         return None
 
 
-icon_img = load_image_safe("hacker_icon .png")
+icon_img = load_image_safe("hacker_icon.png")
 bg_base64 = get_base64_image("background.png")
 
 st.set_page_config(

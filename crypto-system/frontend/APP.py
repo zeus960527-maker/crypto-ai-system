@@ -110,7 +110,7 @@ bg_base64 = get_base64_image("background.png")
 
 st.set_page_config(
     page_title="加密貨幣 AI 策略系統",
-    page_icon=icon_img if icon_img else "💻",
+    page_icon="🚀",
     layout="wide",
 )
 

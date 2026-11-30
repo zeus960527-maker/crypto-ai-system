@@ -76,12 +76,25 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
         return None
 
     view_df = filter_single_signal_per_wave(view_df)
-
-    view_df = remember_and_apply_signals(view_df, tf, cfg.symbol)
     view_df = fill_missing_tp_sl(view_df, model_sl_reg, model_tp_reg)
     view_df = filter_single_signal_per_wave(view_df)
 
+    # 圖上只顯示「已寫入 strategy_signal_outbox」的訊號。
+    # 先把即時計算出的 AI 進場點全部清掉，再只套用資料庫裡的記錄。
+    # 這樣資料庫沒有訊號時，圖上就不會出現任何 LONG/SHORT 標記。
+    view_df = view_df.copy()
+    view_df["Long_Signal"] = False
+    view_df["Short_Signal"] = False
+    view_df["Sig_Price"] = np.nan
+    view_df["Stop_Loss"] = np.nan
+    view_df["Take_Profit"] = np.nan
+    if "Trade_Result" in view_df.columns:
+        view_df["Trade_Result"] = "非訊號"
+
+    view_df = remember_and_apply_signals(view_df, tf, cfg.symbol)
+
     latest = view_df.iloc[-1]
+    # ... 後面畫圖邏輯不變 ...
     latest_close = float(latest["close_price"])
     ai_score = float(latest["AI_Prob"]) * 100 if pd.notna(latest["AI_Prob"]) else 0.0
 
@@ -294,9 +307,13 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
         st.warning(f"目前無 {tf} 週期的 K 線資料。")
         return
 
-    last_row = df_tf.iloc[-1]
-    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1], float(last_row["close_price"]), _outbox_stamp(cfg.symbol, tf), user_thresh, trade_style, bt_days)
-    bundle_key = f"_bundle_{cfg.table}_{tf}_{user_thresh}_{trade_style}_{bt_days}"
+        last_row = df_tf.iloc[-1]
+    # v2：圖上只顯示 outbox 已寫入的訊號（強制清掉即時 AI 計算點位）
+    _CHART_SIGNAL_MODE = "outbox_only_v2"
+    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1],
+           float(last_row["close_price"]), _outbox_stamp(cfg.symbol, tf),
+           user_thresh, trade_style, bt_days, _CHART_SIGNAL_MODE)
+    bundle_key = f"_bundle_{cfg.table}_{tf}_{user_thresh}_{trade_style}_{bt_days}_{_CHART_SIGNAL_MODE}"
     cached_bundle = st.session_state.get(bundle_key)
     if cached_bundle is not None and cached_bundle["sig"] == sig:
         bundle = cached_bundle["bundle"]

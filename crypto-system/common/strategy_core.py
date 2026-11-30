@@ -133,14 +133,28 @@ _SAVED_CACHE = set()
 _SAVED_LOCK = threading.Lock()
 
 
+# 寫入 outbox 的時間窗口：只接受「最近 N 小時」內的訊號。
+# 歷史回測結果只供圖表顯示，不會進入 Discord 通知佇列或觸發下單。
+OUTBOX_MAX_AGE_HOURS = 1
+
+
 def save_all_signals_to_outbox(symbol, tf, view_df):
-    """有訊號（且已有止損/止盈、K 線已收盤）就寫入 strategy_signal_outbox；已寫過的不重複寫。"""
+    """只把「最近 OUTBOX_MAX_AGE_HOURS 小時內、已收盤、有止損止盈」的訊號寫入 outbox。
+    歷史回測結果只供圖表顯示，不會進入通知佇列或觸發下單。已寫過的不重複寫。
+    """
     try:
         sigs = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]]
         sigs = sigs[sigs["Stop_Loss"].notna() & sigs["Take_Profit"].notna()]
         if sigs.empty:
             return
+        # 只保留已收盤的 K 線
         sigs = sigs[[_is_bar_closed(t, tf) for t in sigs["open_time"]]]
+        if sigs.empty:
+            return
+        # 關鍵：只寫最近 N 小時內的訊號，避免清空 outbox 後把 30 天歷史全部重發到 Discord／下單
+        now_tw = pd.Timestamp(datetime.now(TAIWAN_TZ).replace(tzinfo=None))
+        cutoff = now_tw - pd.Timedelta(hours=OUTBOX_MAX_AGE_HOURS)
+        sigs = sigs[pd.to_datetime(sigs["open_time"]) >= cutoff]
         if sigs.empty:
             return
         with _SAVED_LOCK:
@@ -516,7 +530,7 @@ def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
 
 
 def build_candidate_signals(df, tf, higher_tf_dfs=None):
-    """候選訊號改為「計分制」：以下 9 項條件各計 1 分，總分 >= 2 即出 Base 訊號。
+    """候選訊號改為「計分制」：以下 9 項條件各計 1 分，總分 >= 1 即出 Base 訊號。
     1. 結構/型態/突破  2. 實體比例  3. RSI 區間  4. 量能放大
     5. 宏觀方向  6. 均線排列  7. 大週期同向  8. 收盤位置  9. 不追高/低
     之後仍會再經 AI 機率過濾。
@@ -603,9 +617,9 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
         & (df["volume"] > df["Vol_SMA20"] * 0.95)
     )
 
-    # ===== 計分制（符合 2 項以上即可出候選訊號）=====
+    # ===== 計分制（符合 1 項以上即可出候選訊號）=====
     # 每一項獨立計 1 分，總分 >= MIN_SCORE 就給 Base 訊號
-    MIN_SCORE = 2
+    MIN_SCORE = 1
 
     # --- 多單條件 ---
     long_c1 = pre_break_long | df["Rule1_Long_Break"] | (df["pattern_bullish_score"] > 0) | (df["close_price"] > df["EMA_21"])

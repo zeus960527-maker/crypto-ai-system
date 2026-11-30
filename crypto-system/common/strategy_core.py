@@ -133,30 +133,44 @@ _SAVED_CACHE = set()
 _SAVED_LOCK = threading.Lock()
 
 
-# 寫入 outbox 的時間窗口：只接受「最近 N 小時」內的訊號。
-# 歷史回測結果只供圖表顯示，不會進入 Discord 通知佇列或觸發下單。
-OUTBOX_MAX_AGE_HOURS = 1
+# 寫入 outbox：只接受「最近 N 根已收盤 K 線」內的訊號（5m → 約 30 分鐘）。
+# 歷史回測結果只供圖表顯示，絕對不會進入 Discord 通知佇列或觸發下單。
+OUTBOX_MAX_BARS = 6          # 最多往回看幾根已收盤 K 線
+OUTBOX_MAX_AGE_HOURS = 0.5   # 額外時間上限（小時），雙重保險
 
 
 def save_all_signals_to_outbox(symbol, tf, view_df):
-    """只把「最近 OUTBOX_MAX_AGE_HOURS 小時內、已收盤、有止損止盈」的訊號寫入 outbox。
+    """只把「最近幾根已收盤 K 線」上的訊號寫入 outbox。
     歷史回測結果只供圖表顯示，不會進入通知佇列或觸發下單。已寫過的不重複寫。
     """
     try:
-        sigs = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]]
+        sigs = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]].copy()
         sigs = sigs[sigs["Stop_Loss"].notna() & sigs["Take_Profit"].notna()]
         if sigs.empty:
             return
+
         # 只保留已收盤的 K 線
-        sigs = sigs[[_is_bar_closed(t, tf) for t in sigs["open_time"]]]
+        closed_mask = [_is_bar_closed(t, tf) for t in sigs["open_time"]]
+        sigs = sigs[closed_mask]
         if sigs.empty:
             return
-        # 關鍵：只寫最近 N 小時內的訊號，避免清空 outbox 後把 30 天歷史全部重發到 Discord／下單
+
+        # 雙重過濾：① 時間不超過 OUTBOX_MAX_AGE_HOURS  ② 只取最近 OUTBOX_MAX_BARS 根
         now_tw = pd.Timestamp(datetime.now(TAIWAN_TZ).replace(tzinfo=None))
         cutoff = now_tw - pd.Timedelta(hours=OUTBOX_MAX_AGE_HOURS)
-        sigs = sigs[pd.to_datetime(sigs["open_time"]) >= cutoff]
+        open_ts = pd.to_datetime(sigs["open_time"])
+        # 若 open_time 帶時區，先轉成 naive 台北時間再比
+        if getattr(open_ts.dt, "tz", None) is not None:
+            open_ts = open_ts.dt.tz_convert("Asia/Taipei").dt.tz_localize(None)
+        sigs = sigs[open_ts >= cutoff]
         if sigs.empty:
             return
+
+        # 只保留時間最新的 N 根（避免同一次掃描寫入過多）
+        sigs = sigs.sort_values("open_time").tail(OUTBOX_MAX_BARS)
+        if sigs.empty:
+            return
+
         with _SAVED_LOCK:
             if len(_SAVED_CACHE) > 10000:
                 _SAVED_CACHE.clear()
@@ -164,6 +178,8 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
         tf_l = str(tf).lower()
         for _, r in sigs.iterrows():
             t0 = pd.Timestamp(r["open_time"])
+            if getattr(t0, "tzinfo", None) is not None:
+                t0 = t0.tz_convert("Asia/Taipei").tz_localize(None)
             cache_key = (symbol, tf_l, t0)
             if cache_key in _SAVED_CACHE:
                 continue
@@ -173,7 +189,7 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
             rows.append({
                 "sym": symbol, "tf": tf_l,
                 "t0": t0_aware,
-                "cot": t0_aware,   # candle_open_time（資料表 NOT NULL）
+                "cot": t0_aware,
                 "d": "LONG" if bool(r["Long_Signal"]) else "SHORT",
                 "e": float(price), "sl": float(r["Stop_Loss"]), "tp": float(r["Take_Profit"]),
                 "w": wave if wave in (WAVE_SMALL, WAVE_LARGE) else None,

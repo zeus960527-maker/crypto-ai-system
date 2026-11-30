@@ -105,7 +105,8 @@ def ensure_schema():
         for col, ddl in (("status", "TEXT NOT NULL DEFAULT 'pending'"),
                          ("sent_at", "TIMESTAMPTZ"),
                          ("error_message", "TEXT"),
-                         ("wave_size", "TEXT")):   # 大小波動標記（小波動 / 大波動）
+                         ("wave_size", "TEXT"),                # 大小波動標記（小波動 / 大波動）
+                         ("candle_open_time", "TIMESTAMPTZ")):  # 對應 K 線開盤時間
             conn.execute(text(f"ALTER TABLE {OUTBOX_TABLE} ADD COLUMN IF NOT EXISTS {col} {ddl}"))
         if not has_status:
             conn.execute(text(f"UPDATE {OUTBOX_TABLE} SET status = 'sent', sent_at = COALESCE(sent_at, now())"))

@@ -671,7 +671,7 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
 
     # ===== 計分制（符合 1 項以上即可出候選訊號）=====
     # 高精度模式：至少 6/9 項成立，且多空分數需有明確差距，避免同根雙向訊號。
-    MIN_SCORE = 4
+    MIN_SCORE = 5
     MIN_SCORE_MARGIN = 1
 
     # --- 多單條件 ---

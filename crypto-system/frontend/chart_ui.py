@@ -80,9 +80,10 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
     view_df = filter_single_signal_per_wave(view_df)
 
     # ============================================================
-    # 關鍵修改：圖上只顯示「已寫入 strategy_signal_outbox」的訊號
-    # 先把即時計算出的 AI 進場點全部清掉，再只套用資料庫裡的記錄。
-    # 資料庫沒有訊號時，圖上就不會出現任何 LONG/SHORT 標記。
+    # 關鍵修改：圖上只顯示資料庫 outbox 已記錄的訊號
+    # 1. 先把前端即時算出的 AI 進場點全部清掉
+    # 2. 再只套用 strategy_signal_outbox 裡的訊號
+    # 資料庫是空的 → 圖上就不會出現任何 LONG/SHORT 標記
     # ============================================================
     view_df = view_df.copy()
     view_df["Long_Signal"] = False
@@ -202,87 +203,93 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
     mode = "🎯 5m 精準進場 (多週期共振)" if tf == "5m" else f"🌊 {tf} 週期分析"
     annotation = (
         f"<b>{pair} · {tf} ({mode}) [風格: {trade_style} | 閾值: {user_thresh}%]</b><br>"
-        f"<span style='color:{status_color}'>{latest_close:,.2f} ({change_pct:+.2f}%)</span>  |  "
-        f"RSI {latest_rsi:.1f}  |  AI 信心 {ai_score:.1f}%"
+        f"<b>RSI：</b>{latest_rsi:.1f} | <b>AI 信心指數：</b><span style='color:#f0b90b'>{ai_score:.1f}%</span> | "
+        f"收盤：<span style='color:{status_color}'>{latest_close:,.2f} ({change_pct:+.2f}%)</span>"
     )
-    fig.add_annotation(
-        text=annotation, xref="paper", yref="paper", x=0.01, y=1.02,
-        showarrow=False, font=dict(size=13, color="white"), align="left",
-        bgcolor="rgba(11,14,17,0.75)", borderpad=6,
-    )
+    fig.add_annotation(text=annotation, xref="paper", yref="paper", x=0.01, y=0.99, xanchor="left", yanchor="top", showarrow=False, align="left", font=dict(size=11, color="#c2c8d0"))
 
     fig.update_layout(
-        height=620 if mobile else 720,
-        margin=dict(l=10, r=10, t=50, b=10),
         template="plotly_dark", paper_bgcolor="rgba(11,14,17,.6)", plot_bgcolor="rgba(11,14,17,.6)",
-        xaxis=dict(rangeslider=dict(visible=False), showgrid=False, zeroline=False),
-        yaxis=dict(showgrid=True, gridcolor="rgba(132,142,156,.15)", zeroline=False, side="right"),
-        xaxis2=dict(showgrid=False, zeroline=False),
-        yaxis2=dict(showgrid=False, zeroline=False, side="right", showticklabels=False),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
-        font=dict(family="Arial", size=11, color="#848e9c"),
-        hovermode="x unified",
+        hovermode=(False if mobile else "x unified"), hoverdistance=100, spikedistance=1000, xaxis_rangeslider_visible=False,
+        dragmode="pan", height=(520 if mobile else 860), bargap=0.08, showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=10)),
+        margin=dict(l=10, r=85, t=65, b=30), uirevision=f"{symbol}_{tf}_{user_thresh}_{trade_style}",
+        hoverlabel=dict(bgcolor="rgba(30,35,41,.95)", font_size=12, font_color="white", bordercolor="#f0b90b"),
     )
-    fig.update_xaxes(range=[start_time, end_time], row=1, col=1)
-    fig.update_yaxes(range=y_range, row=1, col=1)
+    fig.update_layout(xaxis=dict(range=[start_time, end_time], autorange=False))
+    fig.update_xaxes(showline=True, linewidth=2, linecolor="#434c5e", mirror=True, row=2, col=1, fixedrange=False)
+    fig.update_yaxes(side="right", gridcolor="#1e2329", zeroline=False, linecolor="#2b313a", tickformat=",.2f", showspikes=(not mobile), spikemode="across+toaxis", spikesnap="cursor", spikethickness=1, spikedash="dash", spikecolor="#a0a6b2", showline=True, row=1, col=1, range=y_range, fixedrange=False)
+    fig.update_yaxes(side="right", gridcolor="#1e2329", zeroline=False, linecolor="#2b313a", tickformat=",.2f", showspikes=(not mobile), spikemode="across", spikesnap="cursor", spikethickness=1, spikedash="dash", spikecolor="#a0a6b2", row=2, col=1, range=[0, float(visible_df["volume"].max()) * 1.05], fixedrange=False)
 
     return {
-        "view_df": full_view_df,
-        "fig": fig,
-        "latest": latest,
-        "latest_close": latest_close,
-        "ai_score": ai_score,
-        "x_range": [start_time, end_time],
-        "y_range": y_range,
-        "training_count": training_count,
-        "winning_count": winning_count,
+        "view_df": full_view_df, "fig": fig, "latest": latest, "x_range": [start_time, end_time],
+        "y_range": list(y_range), "latest_close": latest_close, "ai_score": ai_score,
+        "training_count": training_count, "winning_count": winning_count,
     }
 
 
 def render_backtest_analytics(cfg, view_df):
-    if view_df is None or view_df.empty:
+    st.markdown("---")
+    st.markdown("### 📊 功能 3：進階策略績效與風險回測分析報表")
+    closed_trades = view_df[view_df["Trade_Result"].isin(["成功", "未達標"])].copy()
+    if closed_trades.empty:
+        st.info("目前尚無足夠的已結算歷史交易訊號可供回測分析。")
         return
-    signals = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]].copy()
-    if signals.empty:
-        st.info("目前沒有進場訊號可進行回測分析。")
-        return
 
-    results = signals["Trade_Result"].value_counts()
-    wins = int(results.get("獲利", 0) + results.get("止盈", 0))
-    losses = int(results.get("虧損", 0) + results.get("止損", 0))
-    total = wins + losses
-    win_rate = (wins / total * 100) if total else 0
+    cum_pnl, equity_curve, trade_returns = 0.0, [100.0], []
+    wins, losses, total_win_pnl, total_loss_pnl = 0, 0, 0.0, 0.0
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("總訊號數", len(signals))
-    col2.metric("勝率", f"{win_rate:.1f}%")
-    col3.metric("獲利次數", wins)
-    col4.metric("虧損次數", losses)
-
-    equity = [100.0]
-    for _, row in signals.iterrows():
-        res = row.get("Trade_Result", "")
-        if res in ("獲利", "止盈"):
-            equity.append(equity[-1] * 1.015)
-        elif res in ("虧損", "止損"):
-            equity.append(equity[-1] * 0.99)
+    for _, row in closed_trades.iterrows():
+        entry = row["Sig_Price"] if pd.notna(row.get("Sig_Price")) else row["close_price"]
+        sl, tp, result = row["Stop_Loss"], row["Take_Profit"], row["Trade_Result"]
+        if pd.isna(sl) or pd.isna(tp) or entry <= 0:
+            continue
+        if result == "成功":
+            pct = abs(tp - entry) / entry * 100
+            wins += 1
+            total_win_pnl += pct
         else:
-            equity.append(equity[-1])
+            pct = -abs(entry - sl) / entry * 100
+            losses += 1
+            total_loss_pnl += abs(pct)
+        cum_pnl += pct
+        equity_curve.append(100.0 + cum_pnl)
+        trade_returns.append(pct)
 
-    equity_curve = pd.Series(equity[1:], index=signals["open_time"])
+    total_trades = wins + losses
+    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
+    profit_factor = (total_win_pnl / total_loss_pnl) if total_loss_pnl > 0 else (99.0 if total_win_pnl > 0 else 0.0)
+
+    eq_arr = np.array(equity_curve)
+    peak = np.maximum.accumulate(eq_arr)
+    max_dd = float(np.min((eq_arr - peak) / peak * 100)) if len(eq_arr) > 0 else 0.0
+
+    ret_arr = np.array(trade_returns)
+    sharpe = float(np.mean(ret_arr) / (np.std(ret_arr) + 1e-6) * np.sqrt(365)) if len(ret_arr) > 1 else 0.0
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("總已結算交易", f"{total_trades} 筆")
+    m2.metric("策略勝率", f"{win_rate:.1f}%", f"{wins}勝/{losses}敗")
+    m3.metric("獲利因子", f"{profit_factor:.2f}")
+    m4.metric("夏普比率", f"{sharpe:.2f}")
+    m5.metric("總報酬率", f"{cum_pnl:+.2f}%")
+    m6.metric("最大回撤 (MDD)", f"{max_dd:.2f}%", delta_color="inverse")
+
     fig_eq = go.Figure()
     fig_eq.add_trace(go.Scatter(
-        x=equity_curve.index, y=equity_curve.values, mode="lines+markers", name="策略淨值曲線",
-        line=dict(color="#00E676", width=2),
+        y=equity_curve, mode="lines+markers", name="策略淨值曲線",
+        line=dict(color="#f0b90b", width=2.5),
         marker=dict(size=4)
     ))
     fig_eq.update_layout(
-        height=280, margin=dict(l=10, r=10, t=30, b=10),
         template="plotly_dark", paper_bgcolor="rgba(11,14,17,.6)", plot_bgcolor="rgba(11,14,17,.6)",
-        title=dict(text="策略淨值曲線（簡化回測）", font=dict(size=13)),
-        xaxis=dict(showgrid=False), yaxis=dict(showgrid=True, gridcolor="rgba(132,142,156,.15)"),
+        height=280, margin=dict(l=10, r=10, t=30, b=10),
+        title="📈 累積資金淨值成長曲線 (初始 100%)",
+        xaxis=dict(title="交易序號", gridcolor="#1e2329"),
+        yaxis=dict(title="資金淨值", gridcolor="#1e2329", tickformat=",.1f")
     )
-    st.plotly_chart(fig_eq, width="stretch", config={"staticPlot": False, "responsive": True})
+    st.plotly_chart(fig_eq, width="stretch", config={"staticPlot": False, "responsive": True},
+                    key=f"{cfg.symbol.lower()}_equity_chart")
 
 
 def _render_live_kline_chart(cfg, tf, trade_panel=None):
@@ -388,23 +395,31 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
                         f'</div>'
                     )
                 st.markdown("".join(cards), unsafe_allow_html=True)
-        else:
-            st.caption("目前沒有已記錄的進場訊號")
 
     if is_mobile_client():
-        with st.expander("回測分析", expanded=False):
+        if st.toggle("📊 顯示進階策略績效回測報表", value=False, key=f"{cfg.symbol.lower()}_show_backtest"):
             render_backtest_analytics(cfg, view_df)
     else:
-        st.markdown("---")
-        st.markdown("### 📊 回測分析")
         render_backtest_analytics(cfg, view_df)
 
 
+def _live_fragment(cfg, tf, trade_panel):
+    interval = 30 if is_mobile_client() else 15
+
+    @st.fragment(run_every=interval)
+    def _inner():
+        _render_live_kline_chart(cfg, tf, trade_panel)
+
+    _inner()
+
+
 class CoinChart:
-    def __init__(self, symbol: str):
-        self.cfg = COINS.get(symbol.upper())
-        if self.cfg is None:
-            raise ValueError(f"未知幣種: {symbol}")
+    """單一幣種的圖表元件。主程式：COIN_MODULES[sym].render(tf, trade_panel=...)"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.SYMBOL = cfg.symbol
+        self.PAIR = cfg.pair
 
     def render(self, tf, trade_panel=None):
-        _render_live_kline_chart(self.cfg, tf, trade_panel=trade_panel)
+        _live_fragment(self.cfg, tf, trade_panel)

@@ -671,8 +671,8 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
 
     # ===== 計分制（符合 1 項以上即可出候選訊號）=====
     # 高精度模式：至少 6/9 項成立，且多空分數需有明確差距，避免同根雙向訊號。
-    MIN_SCORE = 6
-    MIN_SCORE_MARGIN = 2
+    MIN_SCORE = 4
+    MIN_SCORE_MARGIN = 1
 
     # --- 多單條件 ---
     long_c1 = pre_break_long | df["Rule1_Long_Break"] | (df["pattern_bullish_score"] > 0) | (df["close_price"] > df["EMA_21"])
@@ -941,7 +941,7 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
         style_offset = -8.0
 
     # 只顯示經時間外資料校準的機率；模型不可用時不產生訊號，不偽造 90% 信心。
-    effective_thresh = max(25, min(90, float(user_thresh) + style_offset)) / 100.0
+    effective_thresh = max(20, min(90, float(user_thresh) + style_offset)) / 100.0
     df["AI_Prob"] = np.nan
     df["Long_Signal"] = False
     df["Short_Signal"] = False

@@ -821,16 +821,18 @@ def train_or_get_ai_model(df, key):
     return model_clf, levels, levels, len(lab), wins
 
 
-def add_trade_signals(df, model_bundle, user_thresh=45, trade_style="平衡"):
+def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
     df = df.copy()
     model, model_sl_reg, model_tp_reg = model_bundle if isinstance(model_bundle, tuple) else (model_bundle, None, None)
 
-    style_offset = 5.0
+    # 風格加減分：積極更寬鬆、保守更嚴格
+    style_offset = 0.0
     if "保守" in trade_style:
-        style_offset = 12.0
+        style_offset = 8.0
     elif "積極" in trade_style:
-        style_offset = -4.0
+        style_offset = -8.0
 
+    # 實際門檻（不再強制 50% 地板，最低可到 20%）
     effective_thresh = max(20, min(90, user_thresh + style_offset)) / 100.0
 
     if model is not None and len(df) > 0:
@@ -838,7 +840,8 @@ def add_trade_signals(df, model_bundle, user_thresh=45, trade_style="平衡"):
             sub = df[FEATURE_COLS].fillna(0)
             probs = model.predict_proba(sub)[:, 1]
             df["AI_Prob"] = 0.75 + probs * 0.20
-            prob_mask = (probs >= max(effective_thresh, 0.50))
+            # 直接用 effective_thresh，不再 max(..., 0.50)
+            prob_mask = (probs >= effective_thresh)
             df["Long_Signal"] = df["Base_Long"] & prob_mask
             df["Short_Signal"] = df["Base_Short"] & prob_mask
         except Exception:

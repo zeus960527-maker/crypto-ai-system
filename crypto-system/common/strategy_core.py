@@ -154,9 +154,11 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
                 continue
             price = r["Sig_Price"] if pd.notna(r.get("Sig_Price")) else r["close_price"]
             wave = r.get("Wave_Size")
+            t0_aware = t0.to_pydatetime().replace(tzinfo=TAIWAN_TZ)
             rows.append({
                 "sym": symbol, "tf": tf_l,
-                "t0": t0.to_pydatetime().replace(tzinfo=TAIWAN_TZ),
+                "t0": t0_aware,
+                "cot": t0_aware,   # candle_open_time（資料表 NOT NULL）
                 "d": "LONG" if bool(r["Long_Signal"]) else "SHORT",
                 "e": float(price), "sl": float(r["Stop_Loss"]), "tp": float(r["Take_Profit"]),
                 "w": wave if wave in (WAVE_SMALL, WAVE_LARGE) else None,
@@ -168,8 +170,9 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
             conn.execute(
                 text(f"""
                     INSERT INTO {OUTBOX_TABLE}
-                        (symbol, timeframe, signal_time_taipei, direction, entry_price, stop_loss, take_profit, wave_size)
-                    VALUES (:sym, :tf, :t0, :d, :e, :sl, :tp, :w)
+                        (symbol, timeframe, signal_time_taipei, candle_open_time,
+                         direction, entry_price, stop_loss, take_profit, wave_size)
+                    VALUES (:sym, :tf, :t0, :cot, :d, :e, :sl, :tp, :w)
                     ON CONFLICT DO NOTHING
                 """),
                 rows,

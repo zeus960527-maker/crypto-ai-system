@@ -105,7 +105,8 @@ def ensure_schema():
         for col, ddl in (("status", "TEXT NOT NULL DEFAULT 'pending'"),
                          ("sent_at", "TIMESTAMPTZ"),
                          ("error_message", "TEXT"),
-                         ("wave_size", "TEXT")):   # 大小波動標記（小波動 / 大波動）
+                         ("wave_size", "TEXT"),   # 大小波動標記（小波動 / 大波動）
+                         ("candle_open_time", "TIMESTAMPTZ")):  # 對應 K 線開盤時間（與 signal_time 通常相同）
             conn.execute(text(f"ALTER TABLE {OUTBOX_TABLE} ADD COLUMN IF NOT EXISTS {col} {ddl}"))
         if not has_status:
             conn.execute(text(f"UPDATE {OUTBOX_TABLE} SET status = 'sent', sent_at = COALESCE(sent_at, now())"))
@@ -1019,11 +1020,13 @@ def compute_signals(cfg, tf="5m", user_thresh=45, trade_style="平衡", days=30,
     model, model_sl_reg, model_tp_reg, _, _ = train_or_get_ai_model(df_tf, f"{cfg.symbol}_{tf}")
     df_tf = add_trade_signals(df_tf, (model, model_sl_reg, model_tp_reg), user_thresh=user_thresh, trade_style=trade_style)
     df_tf = filter_single_signal_per_wave(df_tf)
-    if apply_outbox_memory:
-        df_tf = remember_and_apply_signals(df_tf, tf, cfg.symbol)
     df_tf = fill_missing_tp_sl(df_tf, model_sl_reg, model_tp_reg)
     df_tf = filter_single_signal_per_wave(df_tf)
+    if apply_outbox_memory:
+        # 最後套用 outbox，強制保留已寫入的訊號（避免被一波一單規則濾掉）
+        df_tf = remember_and_apply_signals(df_tf, tf, cfg.symbol)
     if save_outbox:
         # 以最終出現在 K 線上的訊號為準，且只寫已收盤的 K 線
+        # （save 時通常 apply_outbox_memory=False，寫入的是純計算後的結果）
         save_all_signals_to_outbox(cfg.symbol, tf, df_tf)
     return df_tf

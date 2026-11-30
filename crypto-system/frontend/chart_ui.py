@@ -81,7 +81,6 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
 
     # 圖上只顯示「已寫入 strategy_signal_outbox」的訊號。
     # 先把即時計算出的 AI 進場點全部清掉，再只套用資料庫裡的記錄。
-    # 這樣資料庫沒有訊號時，圖上就不會出現任何 LONG/SHORT 標記。
     view_df = view_df.copy()
     view_df["Long_Signal"] = False
     view_df["Short_Signal"] = False
@@ -94,7 +93,6 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
     view_df = remember_and_apply_signals(view_df, tf, cfg.symbol)
 
     latest = view_df.iloc[-1]
-    # ... 後面畫圖邏輯不變 ...
     latest_close = float(latest["close_price"])
     ai_score = float(latest["AI_Prob"]) * 100 if pd.notna(latest["AI_Prob"]) else 0.0
 
@@ -117,7 +115,7 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
 
     low, high = visible_df["low_price"].min(), visible_df["high_price"].max()
     span = max(high - low, abs(high) * 0.001, 1e-8)
-    center_y = (high + low) / 2  # 以可見範圍的高低點置中，K 線整體位於圖表正中
+    center_y = (high + low) / 2
     half = max(span / 2, abs(high) * 0.0005) * cfg.y_scale
     y_range = [center_y - half, center_y + half]
     change_pct = ((latest_close - latest["open_price"]) / latest["open_price"] * 100) if latest["open_price"] else 0
@@ -132,28 +130,29 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
         line=dict(width=2.2 if mobile else 1.3),
         increasing_line_color="#0ECB81", increasing_fillcolor="#0ECB81",
         decreasing_line_color="#F6465D", decreasing_fillcolor="#F6465D",
-        hoverinfo="none",
         xaxis="x", yaxis="y",
     ), row=1, col=1)
 
-    for ema, color, width in [("EMA_21", "#2962FF", 1.5), ("EMA_50", "#FFFFFF", 1.5), ("EMA_100", "#FF5252", 1.8)]:
+    for ema, color in [("EMA_9", "#F0B90B"), ("EMA_21", "#3861FB"), ("EMA_55", "#848E9C")]:
+        if ema in plot_df.columns:
+            fig.add_trace(go.Scatter(
+                x=plot_df["open_time"], y=plot_df[ema], mode="lines", name=ema.replace("_", ""),
+                line=dict(width=1.2, color=color), hoverinfo="none",
+                xaxis="x", yaxis="y",
+            ), row=1, col=1)
+
+    if "Trend_Resistance" in plot_df.columns:
         fig.add_trace(go.Scatter(
-            x=plot_df["open_time"], y=plot_df[ema], mode="lines", name=ema.replace("_", ""),
-            line=dict(color=color, width=width), hoverinfo="none",
+            x=plot_df["open_time"], y=plot_df["Trend_Resistance"], mode="lines", name="壓力趨勢線",
+            line=dict(color="rgba(246,70,93,.7)", width=1.5, dash="dash"), hoverinfo="none",
             xaxis="x", yaxis="y",
         ), row=1, col=1)
-
-    fig.add_trace(go.Scatter(
-        x=plot_df["open_time"], y=plot_df["Trend_Resistance"], mode="lines", name="壓力趨勢線",
-        line=dict(color="rgba(246,70,93,.7)", width=1.5, dash="dash"), hoverinfo="none",
-        xaxis="x", yaxis="y",
-    ), row=1, col=1)
-
-    fig.add_trace(go.Scatter(
-        x=plot_df["open_time"], y=plot_df["Trend_Support"], mode="lines", name="支撐趨勢線",
-        line=dict(color="rgba(14,203,129,.7)", width=1.5, dash="dash"), hoverinfo="none",
-        xaxis="x", yaxis="y",
-    ), row=1, col=1)
+    if "Trend_Support" in plot_df.columns:
+        fig.add_trace(go.Scatter(
+            x=plot_df["open_time"], y=plot_df["Trend_Support"], mode="lines", name="支撐趨勢線",
+            line=dict(color="rgba(14,203,129,.7)", width=1.5, dash="dash"), hoverinfo="none",
+            xaxis="x", yaxis="y",
+        ), row=1, col=1)
 
     long_df = plot_df[plot_df["Long_Signal"]].copy()
     if not long_df.empty:
@@ -200,29 +199,32 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
 
     mode = "🎯 5m 精準進場 (多週期共振)" if tf == "5m" else f"🌊 {tf} 週期分析"
     annotation = (
-        f"<b>{pair} · {tf} ({mode}) [風格: {trade_style} | 閾值: {user_thresh}%]</b><br>"
-        f"<b>RSI：</b>{latest_rsi:.1f} | <b>AI 信心指數：</b><span style='color:#f0b90b'>{ai_score:.1f}%</span> | "
-        f"收盤：<span style='color:{status_color}'>{latest_close:,.2f} ({change_pct:+.2f}%)</span>"
+        f"<b>{symbol}</b>  {latest_close:,.2f}  "
+        f"<span style='color:{status_color}'>{change_pct:+.2f}%</span>  |  RSI {latest_rsi:.1f}  |  {mode}"
     )
-    fig.add_annotation(text=annotation, xref="paper", yref="paper", x=0.01, y=0.99, xanchor="left", yanchor="top", showarrow=False, align="left", font=dict(size=11, color="#c2c8d0"))
-
     fig.update_layout(
+        title=dict(text=annotation, x=0.01, xanchor="left", font=dict(size=14, color="#EAECEF")),
         template="plotly_dark", paper_bgcolor="rgba(11,14,17,.6)", plot_bgcolor="rgba(11,14,17,.6)",
-        hovermode=(False if mobile else "x unified"), hoverdistance=100, spikedistance=1000, xaxis_rangeslider_visible=False,
-        dragmode="pan", height=(520 if mobile else 860), bargap=0.08, showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=10)),
-        margin=dict(l=10, r=85, t=65, b=30), uirevision=f"{symbol}_{tf}_{user_thresh}_{trade_style}",
-        hoverlabel=dict(bgcolor="rgba(30,35,41,.95)", font_size=12, font_color="white", bordercolor="#f0b90b"),
+        height=620 if not mobile else 480,
+        margin=dict(l=10, r=10, t=40, b=10),
+        showlegend=False,
+        xaxis=dict(rangeslider=dict(visible=False), gridcolor="#1e2329", showgrid=True),
+        yaxis=dict(gridcolor="#1e2329", showgrid=True, side="right"),
+        xaxis2=dict(gridcolor="#1e2329"),
+        yaxis2=dict(gridcolor="#1e2329", showgrid=False, side="right"),
     )
-    fig.update_layout(xaxis=dict(range=[start_time, end_time], autorange=False))
-    fig.update_xaxes(showline=True, linewidth=2, linecolor="#434c5e", mirror=True, row=2, col=1, fixedrange=False)
-    fig.update_yaxes(side="right", gridcolor="#1e2329", zeroline=False, linecolor="#2b313a", tickformat=",.2f", showspikes=(not mobile), spikemode="across+toaxis", spikesnap="cursor", spikethickness=1, spikedash="dash", spikecolor="#a0a6b2", showline=True, row=1, col=1, range=y_range, fixedrange=False)
-    fig.update_yaxes(side="right", gridcolor="#1e2329", zeroline=False, linecolor="#2b313a", tickformat=",.2f", showspikes=(not mobile), spikemode="across", spikesnap="cursor", spikethickness=1, spikedash="dash", spikecolor="#a0a6b2", row=2, col=1, range=[0, float(visible_df["volume"].max()) * 1.05], fixedrange=False)
 
     return {
-        "view_df": full_view_df, "fig": fig, "latest": latest, "x_range": [start_time, end_time],
-        "y_range": list(y_range), "latest_close": latest_close, "ai_score": ai_score,
-        "training_count": training_count, "winning_count": winning_count,
+        "view_df": view_df,
+        "fig": fig,
+        "latest": latest,
+        "latest_close": latest_close,
+        "ai_score": ai_score,
+        "x_range": [start_time, end_time],
+        "y_range": y_range,
+        "training_count": training_count,
+        "winning_count": winning_count,
+        "full_view_df": full_view_df,
     }
 
 
@@ -308,12 +310,22 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
         return
 
         last_row = df_tf.iloc[-1]
+
     # v2：圖上只顯示 outbox 已寫入的訊號（強制清掉即時 AI 計算點位）
-    _CHART_SIGNAL_MODE = "outbox_only_v2"
-    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1],
-           float(last_row["close_price"]), _outbox_stamp(cfg.symbol, tf),
-           user_thresh, trade_style, bt_days, _CHART_SIGNAL_MODE)
-    bundle_key = f"_bundle_{cfg.table}_{tf}_{user_thresh}_{trade_style}_{bt_days}_{_CHART_SIGNAL_MODE}"
+    chart_signal_mode = "outbox_only_v2"
+    outbox_stamp = _outbox_stamp(cfg.symbol, tf)   # 先取出來，避免 UnboundLocalError
+    sig = (
+        len(df_tf),
+        df_tf["open_time"].iloc[0],
+        df_tf["open_time"].iloc[-1],
+        float(last_row["close_price"]),
+        outbox_stamp,
+        user_thresh,
+        trade_style,
+        bt_days,
+        chart_signal_mode,
+    )
+    bundle_key = f"_bundle_{cfg.table}_{tf}_{user_thresh}_{trade_style}_{bt_days}_{chart_signal_mode}"
     cached_bundle = st.session_state.get(bundle_key)
     if cached_bundle is not None and cached_bundle["sig"] == sig:
         bundle = cached_bundle["bundle"]
@@ -323,7 +335,6 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
             st.warning("資料不足，無法產生圖表與策略分析。")
             return
         st.session_state[bundle_key] = {"sig": sig, "bundle": bundle}
-
     view_df, fig, latest, latest_close, ai_score = (
         bundle["view_df"], bundle["fig"], bundle["latest"], bundle["latest_close"], bundle["ai_score"]
     )

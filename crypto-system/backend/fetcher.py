@@ -1,0 +1,188 @@
+"""OKX K 線抓取服務（取代原本 okx_fetcher.py / eth.py / xau.py 三支重複程式）。
+
+每個「幣種 × 週期」一條執行緒（BTC/ETH/XAU × 5m/15m/1h/4h = 12 條），各自：
+  1. 啟動時從資料庫最後一根 K 棒開始回補斷點
+  2. 之後每 FETCH_INTERVAL_SEC 秒抓最新 10 根並 upsert
+
+和舊版的差異：
+  - 資料庫連線字串改讀環境變數 SUPABASE_DB_URL（舊版把密碼寫死在程式碼裡）
+  - 使用連線池與重複使用的 ccxt 物件（舊版每 3 秒、每個週期都重新建立一次）
+  - 回補改成逐批寫入，中途被中斷也不會白做
+  - 修正舊版 BTC/ETH 日誌把「最低價」當成「最新收盤價」印出的小錯誤
+"""
+import threading
+import time
+from contextlib import contextmanager
+
+import ccxt
+import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
+
+from common.config import get_config, raw_database_url
+from common.strategy_core import COINS
+from runtime import beat
+
+TIMEFRAMES = ["5m", "15m", "1h", "4h"]
+FETCH_INTERVAL_SEC = float(get_config("FETCH_INTERVAL_SEC", "3"))
+LOG_EVERY_SEC = 60
+
+# OKX 永續合約代號（ccxt 格式）
+CCXT_SYMBOLS = {sym: f"{sym}/USDT:USDT" for sym in COINS}
+
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def _log(msg):
+    print(f"[fetcher] {time.strftime('%m-%d %H:%M:%S')} {msg}", flush=True)
+
+
+def _get_pool():
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            url = raw_database_url()
+            if not url:
+                raise RuntimeError("找不到環境變數 SUPABASE_DB_URL。")
+            size = len(COINS) * len(TIMEFRAMES)
+            _pool = ThreadedConnectionPool(
+                1, size, dsn=url, connect_timeout=10,
+                options="-c statement_timeout=15000",
+            )
+        return _pool
+
+
+@contextmanager
+def _conn():
+    pool = _get_pool()
+    c = pool.getconn()
+    try:
+        yield c
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        # 連線若已壞掉就直接丟棄，不放回池子
+        pool.putconn(c, close=bool(getattr(c, "closed", 0)))
+
+
+def _upsert_sql(table):
+    return f"""
+        INSERT INTO {table}
+        (timeframe, open_time, open_price, high_price, low_price, close_price, volume)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (timeframe, open_time) DO UPDATE SET
+        high_price = GREATEST({table}.high_price, EXCLUDED.high_price),
+        low_price = LEAST({table}.low_price, EXCLUDED.low_price),
+        close_price = EXCLUDED.close_price,
+        volume = EXCLUDED.volume;
+    """
+
+
+def _rows(tf, ohlcv):
+    # (timeframe, open_time, open, high, low, close, volume)
+    return [(tf, c[0], c[1], c[2], c[3], c[4], c[5]) for c in ohlcv]
+
+
+def _last_open_time(table, tf):
+    with _conn() as c, c.cursor() as cur:
+        cur.execute(f"SELECT MAX(open_time) FROM {table} WHERE timeframe = %s", (tf,))
+        r = cur.fetchone()
+        return r[0] if r and r[0] is not None else None
+
+
+def _write(table, rows):
+    with _conn() as c, c.cursor() as cur:
+        cur.executemany(_upsert_sql(table), rows)
+        c.commit()
+
+
+def _catch_up(exchange, ccxt_symbol, table, label, tf, stop):
+    """歷史斷點回補：從資料庫最後一根往後抓到最新，逐批寫入。回傳最後一根 open_time。"""
+    since = _last_open_time(table, tf)
+    last_seen = since
+    total = 0
+    _log(f"[{label}-{tf}] 開始回補，起點: {since}")
+    while not stop.is_set():
+        params = {"symbol": ccxt_symbol, "timeframe": tf, "limit": 300}
+        if since:
+            params["since"] = since
+        try:
+            ohlcv = exchange.fetch_ohlcv(**params)
+        except Exception as e:
+            _log(f"[{label}-{tf}] 回補 API 錯誤: {e}")
+            break
+        if not ohlcv:
+            break
+        rows = _rows(tf, ohlcv)  # 第一根可能與起點重複，upsert 是冪等的，不需特別處理
+        _write(table, rows)
+        total += len(rows)
+        last_seen = ohlcv[-1][0]
+        if len(ohlcv) < params["limit"]:
+            break
+        nxt = ohlcv[-1][0] + 1
+        if since and nxt <= since:
+            break
+        since = nxt
+        stop.wait(0.2)
+    if total:
+        _log(f"[{label}-{tf}] ✅ 回補完成，共寫入 {total} 筆")
+    return last_seen
+
+
+def _pair_loop(sym, tf, stop):
+    cfg = COINS[sym]
+    ccxt_symbol, table = CCXT_SYMBOLS[sym], cfg.table
+    name = f"fetcher:{sym}:{tf}"
+    exchange = ccxt.okx({"enableRateLimit": True})
+    last_open = None
+    last_log = 0.0
+    fail = 0
+    caught_up = False
+
+    while not stop.is_set():
+        try:
+            if not caught_up:
+                last_open = _catch_up(exchange, ccxt_symbol, table, sym, tf, stop)
+                caught_up = True
+            params = {"symbol": ccxt_symbol, "timeframe": tf, "limit": 10}
+            if last_open:
+                params["since"] = last_open
+            ohlcv = exchange.fetch_ohlcv(**params)
+            if ohlcv:
+                _write(table, _rows(tf, ohlcv))
+                last_open = ohlcv[-1][0]
+                if time.time() - last_log >= LOG_EVERY_SEC:
+                    _log(f"[{sym}-{tf}] 同步中 | 最新收盤價: {ohlcv[-1][4]:,.2f}")
+                    last_log = time.time()
+            fail = 0
+            beat(name)
+            wait = FETCH_INTERVAL_SEC
+        except (psycopg2.Error, ccxt.BaseError, OSError) as e:
+            fail += 1
+            wait = min(5 * fail, 60)  # 連續失敗就退避，最多 60 秒
+            if fail in (1, 5) or fail % 20 == 0:
+                _log(f"[{sym}-{tf}] ⚠️ 同步失敗（第 {fail} 次）: {e}")
+            if isinstance(e, psycopg2.Error):
+                caught_up = False  # DB 出事後重新從資料庫確認起點
+        except Exception as e:
+            fail += 1
+            wait = min(5 * fail, 60)
+            _log(f"[{sym}-{tf}] ❌ 未預期錯誤: {e!r}")
+        stop.wait(wait)
+
+
+def run(stop):
+    threads = []
+    for sym in COINS:
+        for tf in TIMEFRAMES:
+            t = threading.Thread(target=_pair_loop, args=(sym, tf, stop), daemon=True, name=f"fetch-{sym}-{tf}")
+            t.start()
+            threads.append(t)
+            stop.wait(0.3)  # 錯開啟動，避免瞬間同時打 OKX
+    _log(f"K 線抓取服務已啟動：{len(threads)} 條執行緒")
+    while not stop.wait(5):
+        pass

@@ -3,11 +3,13 @@
 流程：領取 pending 訊號 → 發送 Discord → 標記 sent。
   - 429 會依 retry_after 等待後重試一次
   - 4xx（非 429）視為永久失敗，標成 failed，不再重試（避免壞資料卡住整個佇列）
-  - 超過 NOTIFY_MAX_AGE_MIN 分鐘的舊訊號（例如後端停機很久之後才恢復）標成 expired，不再通知；設 0 代表不過期
+  - 訊號時間超過 NOTIFY_MAX_AGE_MIN 分鐘的舊訊號（例如後端停機很久之後才恢復、或一次回補大量歷史訊號）標成 expired，不再通知；設 0 代表不過期
+  - signal_time_taipei 欄位若是 TEXT 型別（舊版資料表），在程式端解析時間，不在資料庫做時間比較
 """
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
+import pandas as pd
 import requests
 from sqlalchemy import text
 
@@ -26,6 +28,18 @@ def _log(msg):
 
 def _now_text():
     return datetime.now(TAIWAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _to_taipei(v):
+    """把資料庫的時間（datetime 或 TEXT）轉成台北時區 datetime；解析不了回傳 None。"""
+    try:
+        ts = pd.to_datetime(v, errors="coerce")
+    except Exception:
+        return None
+    if ts is None or pd.isna(ts):
+        return None
+    ts = ts.tz_localize(TAIWAN_TZ) if ts.tzinfo is None else ts.tz_convert(TAIWAN_TZ)
+    return ts.to_pydatetime()
 
 
 def _px(v):
@@ -86,16 +100,37 @@ def reset_stuck_rows(engine):
 
 
 def expire_old_rows(engine):
+    """以「訊號時間」而不是「寫入時間」判斷是否太舊；時間解析不了的標成 failed，避免卡住佇列。"""
     if MAX_AGE_MIN <= 0:
         return
+    cutoff = datetime.now(TAIWAN_TZ) - timedelta(minutes=MAX_AGE_MIN)
     with engine.begin() as conn:
-        n = conn.execute(text("""
-            UPDATE strategy_signal_outbox
-            SET status = 'expired', error_message = 'too old to notify'
-            WHERE status = 'pending' AND created_at < NOW() - make_interval(mins => :m)
-        """), {"m": int(MAX_AGE_MIN)}).rowcount
-    if n:
-        _log(f"{n} 筆超過 {MAX_AGE_MIN:.0f} 分鐘的舊訊號已略過通知")
+        pending = conn.execute(text(
+            "SELECT id, signal_time_taipei FROM strategy_signal_outbox WHERE status = 'pending'"
+        )).fetchall()
+        old_ids, bad_ids = [], []
+        for sid, st in pending:
+            ts = _to_taipei(st)
+            if ts is None:
+                bad_ids.append(sid)
+            elif ts < cutoff:
+                old_ids.append(sid)
+        if old_ids:
+            conn.execute(text("""
+                UPDATE strategy_signal_outbox
+                SET status = 'expired', error_message = 'too old to notify'
+                WHERE id = ANY(:ids)
+            """), {"ids": old_ids})
+        if bad_ids:
+            conn.execute(text("""
+                UPDATE strategy_signal_outbox
+                SET status = 'failed', error_message = 'bad signal time'
+                WHERE id = ANY(:ids)
+            """), {"ids": bad_ids})
+    if old_ids:
+        _log(f"{len(old_ids)} 筆訊號時間超過 {MAX_AGE_MIN:.0f} 分鐘的舊訊號已略過通知")
+    if bad_ids:
+        _log(f"{len(bad_ids)} 筆訊號時間無法解析，已標成 failed")
 
 
 def process_outbox(engine, webhook_url):
@@ -120,7 +155,8 @@ def process_outbox(engine, webhook_url):
     for sig_id, symbol, tf, direction, sig_time, entry, sl, tp, _ in rows:
         try:
             ok, err, permanent = send_to_discord(
-                webhook_url, build_payload(symbol, tf, direction, sig_time, entry, sl, tp))
+                webhook_url,
+                build_payload(symbol, tf, direction, _to_taipei(sig_time) or sig_time, entry, sl, tp))
         except Exception as e:  # 組訊息出錯也不能讓列卡在 processing
             ok, err, permanent = False, f"build error: {e!r}", True
         with engine.begin() as conn:

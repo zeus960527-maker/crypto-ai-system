@@ -309,7 +309,7 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
         st.warning(f"目前無 {tf} 週期的 K 線資料。")
         return
 
-        last_row = df_tf.iloc[-1]
+    last_row = df_tf.iloc[-1]
 
     # v2：圖上只顯示 outbox 已寫入的訊號（強制清掉即時 AI 計算點位）
     chart_signal_mode = "outbox_only_v2"

@@ -19,7 +19,8 @@ from runtime import beat
 
 POLL_INTERVAL_SECONDS = float(get_config("NOTIFY_POLL_SEC", "10"))
 BATCH_SIZE = 10
-MAX_AGE_MIN = float(get_config("NOTIFY_MAX_AGE_MIN", "120"))
+# 訊號時間超過此分鐘數的 pending 一律標 expired，不再發 Discord（安全網，防止歷史訊號漏網）
+MAX_AGE_MIN = float(get_config("NOTIFY_MAX_AGE_MIN", "60"))
 
 
 def _log(msg):

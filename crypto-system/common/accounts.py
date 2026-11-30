@@ -38,8 +38,8 @@ DEFAULT_TRADE_SETTINGS = {
     "manual_lever": 10,
     "protect_sl": True,
     "trailing_stop": True,
-    "ai_confidence_thresh": 45,
-    "trade_style": "平衡",
+    "ai_confidence_thresh": 35,   # 降低門檻，讓更多機會變成訊號
+    "trade_style": "積極",        # 預設改積極，多頻次
     "backtest_days": 30,
     "enabled_at": "",
 }

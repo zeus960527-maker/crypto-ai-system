@@ -605,7 +605,7 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
 
     # ===== 計分制（符合 2 項以上即可出候選訊號）=====
     # 每一項獨立計 1 分，總分 >= MIN_SCORE 就給 Base 訊號
-    MIN_SCORE = 2
+    MIN_SCORE = 1
 
     # --- 多單條件 ---
     long_c1 = pre_break_long | df["Rule1_Long_Break"] | (df["pattern_bullish_score"] > 0) | (df["close_price"] > df["EMA_21"])

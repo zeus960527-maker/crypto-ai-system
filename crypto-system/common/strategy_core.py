@@ -512,8 +512,10 @@ def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
 
 
 def build_candidate_signals(df, tf, higher_tf_dfs=None):
-    """改為偏「提前進場」邏輯：在突破大陽線出現前，於通道上緣附近、均線多頭排列、
-    量能轉強、RSI 健康時就給候選訊號，而不是等大陽線確認後才進。
+    """候選訊號改為「計分制」：以下 9 項條件各計 1 分，總分 >= 2 即出 Base 訊號。
+    1. 結構/型態/突破  2. 實體比例  3. RSI 區間  4. 量能放大
+    5. 宏觀方向  6. 均線排列  7. 大週期同向  8. 收盤位置  9. 不追高/低
+    之後仍會再經 AI 機率過濾。
     """
     df = df.copy()
     rolling_high = df["high_price"].rolling(20).max()
@@ -597,39 +599,48 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
         & (df["volume"] > df["Vol_SMA20"] * 0.95)
     )
 
-    df["Base_Long"] = (
-        (
-            pre_break_long
-            | df["Rule1_Long_Break"]
-            | (df["close_price"] > df["EMA_21"])
-            | (df["pattern_bullish_score"] > 0)
-        )
-        & (df["Body_Ratio"] > body_min)
-        & df["RSI"].between(rsi_l_min, rsi_l_max)
-        & (df["volume"] > df["Vol_SMA20"] * vol_mult)
-        & macro_long_filter
-        & ema_long_ok
-        & htf_long_ok
-        & close_strong_long
-        & not_chasing_long
-    )
+    # ===== 計分制（符合 2 項以上即可出候選訊號）=====
+    # 每一項獨立計 1 分，總分 >= MIN_SCORE 就給 Base 訊號
+    MIN_SCORE = 2
 
-    df["Base_Short"] = (
-        (
-            pre_break_short
-            | df["Rule1_Short_Break"]
-            | (df["close_price"] < df["EMA_21"])
-            | (df["pattern_bearish_score"] > 0)
-        )
-        & (df["Body_Ratio"] > body_min)
-        & df["RSI"].between(rsi_s_min, rsi_s_max)
-        & (df["volume"] > df["Vol_SMA20"] * vol_mult)
-        & macro_short_filter
-        & ema_short_ok
-        & htf_short_ok
-        & close_strong_short
-        & not_chasing_short
+    # --- 多單條件 ---
+    long_c1 = pre_break_long | df["Rule1_Long_Break"] | (df["pattern_bullish_score"] > 0) | (df["close_price"] > df["EMA_21"])
+    long_c2 = df["Body_Ratio"] > body_min
+    long_c3 = df["RSI"].between(rsi_l_min, rsi_l_max)
+    long_c4 = df["volume"] > df["Vol_SMA20"] * vol_mult
+    long_c5 = macro_long_filter
+    long_c6 = ema_long_ok
+    long_c7 = htf_long_ok
+    long_c8 = close_strong_long
+    long_c9 = not_chasing_long
+
+    long_score = (
+        long_c1.astype(int) + long_c2.astype(int) + long_c3.astype(int) +
+        long_c4.astype(int) + long_c5.astype(int) + long_c6.astype(int) +
+        long_c7.astype(int) + long_c8.astype(int) + long_c9.astype(int)
     )
+    df["Long_Score"] = long_score
+    df["Base_Long"] = long_score >= MIN_SCORE
+
+    # --- 空單條件 ---
+    short_c1 = pre_break_short | df["Rule1_Short_Break"] | (df["pattern_bearish_score"] > 0) | (df["close_price"] < df["EMA_21"])
+    short_c2 = df["Body_Ratio"] > body_min
+    short_c3 = df["RSI"].between(rsi_s_min, rsi_s_max)
+    short_c4 = df["volume"] > df["Vol_SMA20"] * vol_mult
+    short_c5 = macro_short_filter
+    short_c6 = ema_short_ok
+    short_c7 = htf_short_ok
+    short_c8 = close_strong_short
+    short_c9 = not_chasing_short
+
+    short_score = (
+        short_c1.astype(int) + short_c2.astype(int) + short_c3.astype(int) +
+        short_c4.astype(int) + short_c5.astype(int) + short_c6.astype(int) +
+        short_c7.astype(int) + short_c8.astype(int) + short_c9.astype(int)
+    )
+    df["Short_Score"] = short_score
+    df["Base_Short"] = short_score >= MIN_SCORE
+
     df["dir_sign"] = np.where(df["Base_Short"] & ~df["Base_Long"], -1.0, 1.0)
 
     # ===== 大小波動分類：趨勢越強（EMA 間距大、通道斜率陡、大週期與大方向同向）→ 大波動 =====
@@ -647,7 +658,6 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     df["Stop_Loss"] = np.nan
     df["Take_Profit"] = np.nan
     return df
-
 
 def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
     df = df.copy()

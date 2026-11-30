@@ -101,10 +101,13 @@ def reset_stuck_rows(engine):
 
 
 def expire_old_rows(engine):
-    """以「訊號時間」而不是「寫入時間」判斷是否太舊；時間解析不了的標成 failed，避免卡住佇列。"""
-    if MAX_AGE_MIN <= 0:
-        return
-    cutoff = datetime.now(TAIWAN_TZ) - timedelta(minutes=MAX_AGE_MIN)
+    """以「訊號時間」判斷是否太舊；時間解析不了的標成 failed。
+    即使 NOTIFY_MAX_AGE_MIN=0，仍強制把超過 24 小時的舊訊號標 expired，防止歷史訊號被發出。
+    """
+    # 硬下限：再怎麼設也不會通知超過 24 小時的訊號
+    effective_min = MAX_AGE_MIN if MAX_AGE_MIN > 0 else 24 * 60
+    effective_min = min(effective_min, 24 * 60)  # 上限也卡在 24h
+    cutoff = datetime.now(TAIWAN_TZ) - timedelta(minutes=effective_min)
     with engine.begin() as conn:
         pending = conn.execute(text(
             "SELECT id, signal_time_taipei FROM strategy_signal_outbox WHERE status = 'pending'"
@@ -129,7 +132,7 @@ def expire_old_rows(engine):
                 WHERE id = ANY(:ids)
             """), {"ids": bad_ids})
     if old_ids:
-        _log(f"{len(old_ids)} 筆訊號時間超過 {MAX_AGE_MIN:.0f} 分鐘的舊訊號已略過通知")
+        _log(f"{len(old_ids)} 筆訊號時間超過 {effective_min:.0f} 分鐘的舊訊號已略過通知")
     if bad_ids:
         _log(f"{len(bad_ids)} 筆訊號時間無法解析，已標成 failed")
 

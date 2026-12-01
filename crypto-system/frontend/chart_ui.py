@@ -75,9 +75,9 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
     if view_df.empty:
         return None
 
-    view_df = filter_single_signal_per_wave(view_df)
+    view_df = filter_single_signal_per_wave(view_df, tf)
     view_df = fill_missing_tp_sl(view_df, model_sl_reg, model_tp_reg)
-    view_df = filter_single_signal_per_wave(view_df)
+    view_df = filter_single_signal_per_wave(view_df, tf)
 
     # ============================================================
     # 關鍵修改：圖上只顯示資料庫 outbox 已記錄的訊號

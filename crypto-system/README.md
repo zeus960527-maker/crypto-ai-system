@@ -51,7 +51,17 @@ journalctl -u crypto-backend -f
 | `ENABLE_SERVICES` | `fetcher,signals,trader,notifier`，可只開部分（例如拆到不同機器） |
 | `OUTBOX_WRITER_USER` | 用哪個帳號的「AI 門檻/風格/回測天數」產生訊號，預設 `zeus` |
 | `NOTIFY_MAX_AGE_MIN` | 超過幾分鐘的舊訊號不再通知（預設 120；0 = 不過期） |
+| `TRADE_POLL_INTERVAL_SEC` | 後端下單服務讀取資料表訊號的間隔秒數（預設 5） |
+| `TRADE_SIGNAL_MAX_AGE_MIN` | 訊號 K 線開盤時間超過幾分鐘就不再追單（預設 15） |
 | `HEALTH_HOST` / `HEALTH_PORT` | 健康檢查 `GET /health`，預設只聽 127.0.0.1:8080 |
+
+### 下單訊號資料流（重要）
+
+`backend/signal_service.py` 產生並寫入 `strategy_signal_outbox`；`backend/trade_worker.py` 每隔 `TRADE_POLL_INTERVAL_SEC` 秒直接讀取該表最新的 5m 訊號，使用表內的 `entry_price`、`stop_loss`、`take_profit` 下單，不會在 trader 內重新計算訊號。
+
+`strategy_signal_outbox.status` 是 Discord 通知佇列狀態（`pending/sent/expired/...`），不是交易狀態；下單服務不以它作為篩選條件，也不會修改它。因此即使 Discord 已把訊號標成 `sent`，只要訊號仍在有效時間內，交易服務仍能讀取。實際下單是否已執行，請查看 `exchange_order_log`；每筆紀錄會保存對應的 `signal_id`，並以使用者/交易所/幣種/週期/訊號時間做唯一防重。
+
+Google Cloud 後端需設定 `SUPABASE_DB_URL`、`APP_SECRET_KEY`，並確認 `ENABLE_SERVICES` 包含 `fetcher,signals,trader`（需要 Discord 再加 `notifier`）。Streamlit Cloud 前端使用相同的 `SUPABASE_DB_URL` 與 `APP_SECRET_KEY`，只讀取資料庫及儲存使用者設定；不要在 Streamlit Cloud 再啟動第二個 `trader`。
 
 ## 四、從舊架構切換（順序很重要）
 1. **先到 Supabase 重設資料庫密碼**（見下方安全提醒），把新連線字串放進 `.env` 與 Streamlit Secrets。

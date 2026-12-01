@@ -1,9 +1,11 @@
 """自動下單 + 持倉守護（原本藏在 APP.py 的背景執行緒，現在獨立跑在伺服器上）。
 
-- 每 5 秒讀取所有「啟用自動下單」的使用者，直接從 strategy_signal_outbox 取近期訊號並下單
+- 每隔數秒直接讀取 strategy_signal_outbox 的最新 5m 訊號，再依使用者設定下單
 - 每 10 秒檢查持倉，執行止損保護 / 移動止損
 前端 APP.py 只負責讓使用者設定參數與看紀錄，不再下單。
-訊號產生由 signal_service 負責寫入 outbox；本 worker 不再重算策略，只讀資料表。
+
+注意：strategy_signal_outbox.status 是 Discord 通知佇列狀態，不是交易狀態。
+下單服務不讀取、不更新該欄位，避免 Discord 先把訊號標成 sent/expired 後，交易服務就漏單。
 """
 import threading
 import time
@@ -16,26 +18,28 @@ from sqlalchemy import text
 from common.accounts import (
     ExchangeError, OrderSkip, _acct_engine, _get_exchange_creds, _load_settings,
 )
-from common.config import TAIWAN_TZ
+from common.config import TAIWAN_TZ, get_config
 from common.db import get_engine
 from common.exchanges import (
     _okx_request, _bitunix_request, _bingx_request, _bitunix_symbol, _bingx_symbol,
     _fmt_px, get_exchange_instrument, place_exchange_order,
 )
-from common.strategy_core import COINS, OUTBOX_TABLE
+from common.strategy_core import COINS
 from runtime import beat
 
 
-def _claim_order(user, exchange, symbol, tf, sig_time, direction):
+def _claim_order(user, exchange, symbol, tf, sig_time, direction, signal_id=None):
     with _acct_engine().begin() as conn:
         row = conn.execute(
             text("""
-                INSERT INTO exchange_order_log (username, exchange, symbol, timeframe, signal_time, direction, status)
-                VALUES (:u, :ex, :s, :t, :st, :d, 'pending')
+                INSERT INTO exchange_order_log
+                    (username, exchange, symbol, timeframe, signal_time, direction, signal_id, status)
+                VALUES (:u, :ex, :s, :t, :st, :d, :signal_id, 'pending')
                 ON CONFLICT (username, exchange, symbol, timeframe, signal_time) DO NOTHING
                 RETURNING id
             """),
-            {"u": user, "ex": exchange, "s": symbol, "t": tf, "st": sig_time, "d": direction},
+            {"u": user, "ex": exchange, "s": symbol, "t": tf, "st": sig_time,
+             "d": direction, "signal_id": signal_id},
         ).first()
     return row[0] if row else None
 
@@ -288,113 +292,143 @@ def _tw_log(msg):
         pass
 
 
-# 只下「剛出來」的訊號：K 線收盤後最多再等這麼久（分鐘）
-# 5m 策略：signal_time = 該根 K 開盤時間，收盤後約 0～6 分鐘內都算「剛出」
-MAX_BAR_AGE_MIN = 6
 TF = "5m"
+TRADE_POLL_INTERVAL_SEC = max(1.0, float(get_config("TRADE_POLL_INTERVAL_SEC", "5")))
+MAX_BAR_AGE_MIN = max(1.0, float(get_config("TRADE_SIGNAL_MAX_AGE_MIN", "15")))
+_credential_warnings = set()
+_credential_warning_lock = threading.Lock()
+
+def _signal_engine():
+    return get_engine("trade_signals", pool_size=2, max_overflow=1)
 
 
-def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
-    """直接從 strategy_signal_outbox 讀取「剛出現」的訊號，不再重算策略。
+def _as_taipei_datetime(value):
+    """把資料庫時間統一轉成帶 Asia/Taipei 時區的 datetime。"""
+    if value is None:
+        return None
+    try:
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(TAIWAN_TZ)
+        else:
+            ts = ts.tz_convert(TAIWAN_TZ)
+        return ts.to_pydatetime()
+    except Exception:
+        return None
 
-    只取最近 MAX_BAR_AGE_MIN 分鐘內的訊號；過期一律不下單。
-    sig_cache：同一輪 worker 迴圈內跨使用者共用已查過的 outbox 列，避免重複打 DB。
+
+def _parse_enabled_at(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+        return dt.replace(tzinfo=TAIWAN_TZ) if dt.tzinfo is None else dt.astimezone(TAIWAN_TZ)
+    except Exception:
+        return None
+
+
+def _load_outbox_signals(now_tw):
+    """只從 strategy_signal_outbox 取最新有效訊號，不重算策略、不依賴 Discord status。
+
+    每個幣種只取最新一筆，避免後端重啟時把最近幾根 K 線內的多筆訊號一次補成多張單。
+    訊號時間以 candle_open_time 為準；舊資料沒有值時回退 signal_time_taipei。
     """
-    if sig_cache is None:
-        sig_cache = {}
+    with _signal_engine().connect() as conn:
+        rows = conn.execute(text("""
+            SELECT id, symbol, timeframe, candle_open_time, signal_time_taipei,
+                   direction, entry_price, stop_loss, take_profit, wave_size
+            FROM strategy_signal_outbox
+            WHERE LOWER(timeframe) = :tf
+              AND entry_price IS NOT NULL
+              AND stop_loss IS NOT NULL
+              AND take_profit IS NOT NULL
+            ORDER BY id DESC
+            LIMIT 200
+        """), {"tf": TF}).mappings().all()
 
-    cache_key = "outbox_recent"
-    if cache_key not in sig_cache:
+    latest_by_symbol = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if symbol not in COINS or symbol in latest_by_symbol:
+            continue
+
+        # 先標記已看過該幣種；若最新訊號資料不合法，也不回頭執行更舊的訊號。
+        bar_t = _as_taipei_datetime(row.get("candle_open_time"))
+        if bar_t is None:
+            # 舊版資料表的 signal_time_taipei 可能是 TEXT，因此在 Python 端解析，
+            # 不在 SQL 中拿 TEXT 和 TIMESTAMPTZ 比較。
+            bar_t = _as_taipei_datetime(row.get("signal_time_taipei"))
+        if bar_t is None:
+            _tw_log(f"outbox 訊號 {row.get('id')} 時間格式錯誤，略過")
+            latest_by_symbol[symbol] = None
+            continue
+        age_sec = (now_tw - bar_t).total_seconds()
+        if age_sec < -60 or age_sec > MAX_BAR_AGE_MIN * 60:
+            latest_by_symbol[symbol] = None
+            continue
+
+        direction = str(row.get("direction") or "").strip().upper()
+        if direction not in ("LONG", "SHORT"):
+            _tw_log(f"outbox 訊號 {row.get('id')} 方向無效：{direction}")
+            latest_by_symbol[symbol] = None
+            continue
         try:
-            engine = get_engine("strategy", pool_size=2, max_overflow=1)
-            cutoff = now_tw - timedelta(minutes=MAX_BAR_AGE_MIN)
-            # signal_time_taipei 是 TIMESTAMPTZ；用台北時間比較即可
-            cutoff_aware = cutoff.replace(tzinfo=TAIWAN_TZ) if cutoff.tzinfo is None else cutoff
-            with engine.connect() as conn:
-                rows = conn.execute(
-                    text(f"""
-                        SELECT symbol, timeframe, signal_time_taipei, direction,
-                               entry_price, stop_loss, take_profit, created_at
-                        FROM {OUTBOX_TABLE}
-                        WHERE LOWER(timeframe) = :tf
-                          AND signal_time_taipei >= :cutoff
-                          AND stop_loss IS NOT NULL
-                          AND take_profit IS NOT NULL
-                          AND entry_price IS NOT NULL
-                        ORDER BY signal_time_taipei DESC, created_at DESC
-                        LIMIT 50
-                    """),
-                    {"tf": TF, "cutoff": cutoff_aware},
-                ).mappings().all()
-            sig_cache[cache_key] = [dict(r) for r in rows]
-        except Exception as e:
-            _tw_log(f"{user}: 讀取 outbox 失敗：{e}")
-            sig_cache[cache_key] = []
+            price = float(row["entry_price"])
+            sl = float(row["stop_loss"])
+            tp = float(row["take_profit"])
+        except (TypeError, ValueError):
+            latest_by_symbol[symbol] = None
+            continue
+        if not all(map(lambda x: x > 0 and x < float("inf"), (price, sl, tp))):
+            latest_by_symbol[symbol] = None
+            continue
+        # 防止資料表中的止損/止盈方向顛倒時送出危險訂單。
+        if (direction == "LONG" and not (sl < price < tp)) or \
+           (direction == "SHORT" and not (tp < price < sl)):
+            _tw_log(f"outbox 訊號 {row.get('id')} 價格關係不合理，略過：{direction} entry={price} SL={sl} TP={tp}")
+            latest_by_symbol[symbol] = None
+            continue
 
+        latest_by_symbol[symbol] = {
+            "signal_id": int(row["id"]),
+            "sym": symbol,
+            "pair": COINS[symbol].pair,
+            "bar_t_aware": bar_t,
+            # exchange_order_log.signal_time 是舊版 TIMESTAMP（無時區），沿用台北時間 naive 格式。
+            "bar_t": bar_t.replace(tzinfo=None),
+            "direction": direction,
+            "price": price,
+            "sl": sl,
+            "tp": tp,
+            "wave_size": row.get("wave_size"),
+        }
+
+    return [sig for sig in latest_by_symbol.values() if sig is not None]
+
+
+def _collect_signals(enabled_at, now_tw, outbox_signals):
+    """從已載入的資料表訊號中，篩出該使用者啟用自動下單後可執行的訊號。"""
     found = []
-    seen_sym = set()  # 每個幣種本輪只取最新一筆有效訊號
-    for r in sig_cache[cache_key]:
-        try:
-            sym_raw = str(r["symbol"] or "").strip().upper()
-            # outbox 可能存 "BTC" 或 "BTC-USDT-SWAP" 等形式
-            sym = None
-            cfg = None
-            for coin_sym, coin_cfg in COINS.items():
-                if sym_raw == coin_sym or sym_raw.startswith(coin_sym) or coin_sym in sym_raw:
-                    sym = coin_sym
-                    cfg = coin_cfg
-                    break
-            if not sym or sym in seen_sym:
-                continue
-
-            direction = str(r["direction"] or "").strip().upper()
-            if "LONG" in direction or "BUY" in direction or "多" in direction:
-                direction = "LONG"
-            elif "SHORT" in direction or "SELL" in direction or "空" in direction:
-                direction = "SHORT"
-            else:
-                continue
-
-            bar_t = pd.Timestamp(r["signal_time_taipei"])
-            if getattr(bar_t, "tzinfo", None) is not None:
-                bar_t = bar_t.tz_convert("Asia/Taipei").tz_localize(None)
-            bar_t = bar_t.to_pydatetime()
-
-            # 訊號時間 = K 線開盤時間；收盤後超過 MAX_BAR_AGE_MIN 就不下
-            age_sec = (now_tw - bar_t).total_seconds()
-            if age_sec > MAX_BAR_AGE_MIN * 60:
-                continue
-            # 尚未收盤的當根（理論上 outbox 不該寫，防呆）
-            if age_sec < 0:
-                continue
-            if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
-                continue
-
-            price = float(r["entry_price"])
-            sl = float(r["stop_loss"])
-            tp = float(r["take_profit"])
-            if not (price > 0 and sl > 0 and tp > 0):
-                continue
-
-            found.append({
-                "sym": sym,
-                "pair": cfg.pair,
-                "bar_t": bar_t,
-                "direction": direction,
-                "price": price,
-                "sl": sl,
-                "tp": tp,
-            })
-            seen_sym.add(sym)
-        except Exception as e:
-            _tw_log(f"{user}: 解析 outbox 列失敗：{e}")
+    for sig in outbox_signals:
+        bar_t = sig["bar_t_aware"]
+        if (now_tw - bar_t).total_seconds() > MAX_BAR_AGE_MIN * 60:
+            continue
+        # 開啟自動下單前已收盤的 K 線不補單。
+        if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
+            continue
+        found.append(sig)
     return found
 
 def _execute_signals(user, exchange, creds, s, signals):
     claimed = []
     for sig in signals:
         try:
-            oid = _claim_order(user, exchange, sig["sym"], TF, sig["bar_t"], sig["direction"])
+            oid = _claim_order(
+                user, exchange, sig["sym"], TF, sig["bar_t"], sig["direction"],
+                signal_id=sig.get("signal_id"),
+            )
         except Exception as e:
             _tw_log(f"{user} {sig['sym']}: 登記訂單失敗：{e}")
             continue
@@ -425,17 +459,25 @@ def _execute_signals(user, exchange, creds, s, signals):
             _tw_log(f"{user} {exchange} {sig['sym']} 失敗：{e}")
 
 def _worker_loop(stop):
-    _tw_log("背景下單執行緒已啟動")
+    _tw_log(
+        f"背景下單執行緒已啟動：直接讀取 strategy_signal_outbox，"
+        f"每 {TRADE_POLL_INTERVAL_SEC:g} 秒檢查一次，訊號最長 {MAX_BAR_AGE_MIN:g} 分鐘"
+    )
     while not stop.is_set():
-        if stop.wait(5):
+        if stop.wait(TRADE_POLL_INTERVAL_SEC):
             break
         beat("trade_worker")
         try:
             with _acct_engine().connect() as conn:
                 users = conn.execute(text("SELECT username, settings_json FROM app_users")).fetchall()
 
-            now_tw = datetime.now(TAIWAN_TZ).replace(tzinfo=None)
-            sig_cache = {}
+            now_tw = datetime.now(TAIWAN_TZ)
+            try:
+                # 全部使用者共用同一批 DB 訊號；不在 trader 內重算策略。
+                outbox_signals = _load_outbox_signals(now_tw)
+            except Exception as e:
+                _tw_log(f"讀取 strategy_signal_outbox 失敗：{e!r}")
+                outbox_signals = []
 
             for row in users:
                 user = row[0]
@@ -448,18 +490,26 @@ def _worker_loop(stop):
                     try:
                         creds = _get_exchange_creds(user, exchange)
                         if not creds.get("key") or not creds.get("secret"):
+                            warn_key = (user, exchange)
+                            with _credential_warning_lock:
+                                should_warn = warn_key not in _credential_warnings
+                                _credential_warnings.add(warn_key)
+                            if should_warn:
+                                _tw_log(f"{user}: 自動下單已開啟，但 {exchange} API Key/Secret 未設定或無法解密，暫不下單")
                             continue
-                    except Exception:
+                    except Exception as e:
+                        warn_key = (user, exchange)
+                        with _credential_warning_lock:
+                            should_warn = warn_key not in _credential_warnings
+                            _credential_warnings.add(warn_key)
+                        if should_warn:
+                            _tw_log(f"{user}: 讀取 {exchange} API 金鑰失敗：{e}")
                         continue
+                    with _credential_warning_lock:
+                        _credential_warnings.discard((user, exchange))
 
-                    enabled_at = None
-                    try:
-                        if s.get("enabled_at"):
-                            enabled_at = datetime.fromisoformat(str(s["enabled_at"]))
-                    except Exception:
-                        enabled_at = None
-
-                    signals = _collect_signals(user, s, enabled_at, now_tw, sig_cache)
+                    enabled_at = _parse_enabled_at(s.get("enabled_at"))
+                    signals = _collect_signals(enabled_at, now_tw, outbox_signals)
                     if signals:
                         _execute_signals(user, exchange, creds, s, signals)
                 except Exception as e:

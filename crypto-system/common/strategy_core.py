@@ -163,6 +163,15 @@ def ensure_schema():
             ))
     except Exception as e:
         _log(f"建立 outbox 唯一索引略過：{e}")
+    try:
+        with engine.begin() as conn:
+            # 下單服務依週期與新增 ID 讀取最新訊號；兼容舊資料庫的 TEXT 訊號時間欄位。
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS idx_outbox_trade_id "
+                f"ON {OUTBOX_TABLE} (timeframe, id DESC);"
+            ))
+    except Exception as e:
+        _log(f"建立 outbox 下單查詢索引略過：{e}")
 
 
 _SAVED_CACHE = set()

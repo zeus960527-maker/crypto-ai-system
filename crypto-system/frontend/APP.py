@@ -530,7 +530,7 @@ def _render_order_log(user):
         with _acct_engine().connect() as conn:
             df = pd.read_sql(
                 text("""
-                    SELECT signal_time, exchange, symbol, timeframe, direction, status, detail
+                    SELECT signal_id, signal_time, exchange, symbol, timeframe, direction, status, detail
                     FROM exchange_order_log WHERE username = :u ORDER BY id DESC LIMIT 10
                 """),
                 con=conn, params={"u": user},
@@ -541,6 +541,7 @@ def _render_order_log(user):
         return
     df["signal_time"] = pd.to_datetime(df["signal_time"]).dt.strftime("%m/%d %H:%M")
     df = df.rename(columns={
+        "signal_id": "訊號 ID",
         "signal_time": "訊號時間", "exchange": "交易所", "symbol": "幣種", "timeframe": "週期",
         "direction": "方向", "status": "狀態", "detail": "說明",
     })

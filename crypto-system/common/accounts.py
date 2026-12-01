@@ -92,12 +92,17 @@ def ensure_schema():
                 timeframe TEXT NOT NULL,
                 signal_time TIMESTAMP NOT NULL,
                 direction TEXT NOT NULL,
+                signal_id BIGINT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 detail TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 UNIQUE (username, exchange, symbol, timeframe, signal_time)
             )
         """))
+        # 既有資料庫升級：記錄這筆下單對應的 strategy_signal_outbox.id。
+        conn.execute(text(
+            "ALTER TABLE exchange_order_log ADD COLUMN IF NOT EXISTS signal_id BIGINT"
+        ))
 
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS position_guard (

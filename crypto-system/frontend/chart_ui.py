@@ -367,6 +367,16 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
 
         st.markdown("---")
         st.markdown("#### 📌 最近進場訊號")
+        # 診斷資訊（確認無誤後可刪除這段）：頁面實際連到哪個專案、outbox 有幾筆、最新 K 線是幾點
+        try:
+            _db_user = core._engine().url.username  # 只含「postgres.專案代碼」，不含密碼
+        except Exception:
+            _db_user = "?"
+        try:
+            _last_bar = view_df["open_time"].iloc[-1].strftime("%m/%d %H:%M")
+        except Exception:
+            _last_bar = "?"
+        st.caption(f"🔎 連線專案：{_db_user}｜outbox（筆數, 最大id）：{_outbox_stamp(cfg.symbol, tf)}｜最新K線：{_last_bar}")
         recent_signals = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]].copy()
         if not recent_signals.empty:
             _mobile_ui = is_mobile_client()

@@ -1203,20 +1203,55 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
     return df
 
 
-def filter_single_signal_per_wave(df):
-    """一波一單；小波動與大波動各自獨立計算（大波段進行中，仍可出現同方向的小波動訊號）。
-    出現反方向訊號時，兩種波動的「目前這一波」都重置。"""
+# 一波一單的「結束」條件：同方向、同波動大小的上一張單，只要符合下列任一項就視為結束，可以再出新單。
+#   1. 該單的止盈或止損已被後續 K 線觸及
+#   2. 距離該單已超過觀察期（小波動 = LEVEL_HORIZON、大波動 = ×LARGE_HORIZON_MULT、區間 = ×RANGE_HORIZON_MULT）
+# 沒有這個規則時，單邊行情只能出第一張，之後要等反方向訊號才會重置（可能好幾個小時完全沒訊號）。
+# 環境變數 WAVE_EXPIRE=0 可還原成舊行為（只靠反方向訊號重置）。
+WAVE_EXPIRE = get_config("WAVE_EXPIRE", "1").lower() not in ("0", "false", "off", "no")
+
+
+def filter_single_signal_per_wave(df, tf="5m"):
+    """一波一單；小波動、大波動、區間各自獨立計算（大波段進行中，仍可出現同方向的小波動訊號）。
+    「這一波」在下列情況結束：出現反方向訊號、該單止盈/止損已被觸及、或超過觀察期（見 WAVE_EXPIRE）。"""
     if df is None or df.empty:
         return df
     df = df.copy()
     if "Long_Signal" not in df.columns or "Short_Signal" not in df.columns:
         return df
 
+    n = len(df)
+    has_px = "high_price" in df.columns and "low_price" in df.columns
+    high = df["high_price"].values if has_px else None
+    low = df["low_price"].values if has_px else None
+    sl_arr = pd.to_numeric(df["Stop_Loss"], errors="coerce").values if "Stop_Loss" in df.columns else np.full(n, np.nan)
+    tp_arr = pd.to_numeric(df["Take_Profit"], errors="coerce").values if "Take_Profit" in df.columns else np.full(n, np.nan)
+    h0 = LEVEL_HORIZON.get(str(tf).lower(), 48)
+    horizon = {WAVE_SMALL: h0, WAVE_LARGE: h0 * LARGE_HORIZON_MULT,
+               WAVE_RANGE: max(8, int(h0 * RANGE_HORIZON_MULT))}
+
     long_signals = []
     short_signals = []
     cur = {WAVE_SMALL: None, WAVE_LARGE: None, WAVE_RANGE: None}
-    waves = df["Wave_Size"].values if "Wave_Size" in df.columns else [WAVE_SMALL] * len(df)
+    info = {}   # 波動大小 -> (起始位置, 方向, 止損, 止盈)，供判斷該單是否已結束
+    waves = df["Wave_Size"].values if "Wave_Size" in df.columns else [WAVE_SMALL] * n
     last_range_i = -10 ** 9   # 上一張區間單的位置：區間單可在冷卻 K 線數之後同方向再進場（價格會一再回到同一邊）
+
+    def _expired(w, i):
+        st = info.get(w)
+        if st is None:
+            return True
+        start, d, sl, tp = st
+        if i - start >= horizon[w]:
+            return True
+        if not has_px or not (np.isfinite(sl) and np.isfinite(tp)):
+            return False
+        h, l = high[start + 1:i + 1], low[start + 1:i + 1]
+        if h.size == 0:
+            return False
+        if d == "LONG":
+            return bool((l <= sl).any() or (h >= tp).any())
+        return bool((h >= sl).any() or (l <= tp).any())
 
     for i, (is_l, is_s, w) in enumerate(zip(df["Long_Signal"].fillna(False).astype(bool).values,
                                             df["Short_Signal"].fillna(False).astype(bool).values, waves)):
@@ -1230,16 +1265,21 @@ def filter_single_signal_per_wave(df):
         valid_l = False
         valid_s = False
 
+        if WAVE_EXPIRE and (is_l or is_s) and cur[w] is not None and _expired(w, i):
+            cur[w] = None   # 上一張單已觸及止盈/止損或超過觀察期：視為已結束
+
         if w == WAVE_RANGE and (is_l or is_s) and i - last_range_i >= RANGE_REENTRY_BARS:
             cur[WAVE_RANGE] = None   # 冷卻時間已過：上一張區間單視為已結束
 
         if is_l and cur[w] != "LONG":
             valid_l = True
             cur[w] = "LONG"
+            info[w] = (i, "LONG", sl_arr[i], tp_arr[i])
 
         if is_s and cur[w] != "SHORT":
             valid_s = True
             cur[w] = "SHORT"
+            info[w] = (i, "SHORT", sl_arr[i], tp_arr[i])
 
         if w == WAVE_RANGE and (valid_l or valid_s):
             last_range_i = i
@@ -1326,12 +1366,12 @@ def compute_signals(cfg, tf="5m", user_thresh=45, trade_style="平衡", days=30,
     model, model_sl_reg, model_tp_reg, _, _ = train_or_get_ai_model(df_tf, f"{cfg.symbol}_{tf}")
     df_tf = add_trade_signals(df_tf, (model, model_sl_reg, model_tp_reg), user_thresh=user_thresh, trade_style=trade_style)
     df_tf = clamp_range_signals(df_tf)
-    df_tf = filter_single_signal_per_wave(df_tf)
+    df_tf = filter_single_signal_per_wave(df_tf, tf)
     if apply_outbox_memory:
         df_tf = remember_and_apply_signals(df_tf, tf, cfg.symbol)
     df_tf = fill_missing_tp_sl(df_tf, model_sl_reg, model_tp_reg)
     df_tf = clamp_range_signals(df_tf)
-    df_tf = filter_single_signal_per_wave(df_tf)
+    df_tf = filter_single_signal_per_wave(df_tf, tf)
     if save_outbox:
         # 以最終出現在 K 線上的訊號為準，且只寫已收盤的 K 線
         save_all_signals_to_outbox(cfg.symbol, tf, df_tf)

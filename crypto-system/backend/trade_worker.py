@@ -1,8 +1,9 @@
 """自動下單 + 持倉守護（原本藏在 APP.py 的背景執行緒，現在獨立跑在伺服器上）。
 
-- 每 5 秒讀取所有「啟用自動下單」的使用者，依其設定計算 5m 訊號並下單
+- 每 5 秒讀取所有「啟用自動下單」的使用者，直接從 strategy_signal_outbox 取近期訊號並下單
 - 每 10 秒檢查持倉，執行止損保護 / 移動止損
 前端 APP.py 只負責讓使用者設定參數與看紀錄，不再下單。
+訊號產生由 signal_service 負責寫入 outbox；本 worker 不再重算策略，只讀資料表。
 """
 import threading
 import time
@@ -16,11 +17,12 @@ from common.accounts import (
     ExchangeError, OrderSkip, _acct_engine, _get_exchange_creds, _load_settings,
 )
 from common.config import TAIWAN_TZ
+from common.db import get_engine
 from common.exchanges import (
     _okx_request, _bitunix_request, _bingx_request, _bitunix_symbol, _bingx_symbol,
     _fmt_px, get_exchange_instrument, place_exchange_order,
 )
-from common.strategy_core import COINS, compute_signals
+from common.strategy_core import COINS, OUTBOX_TABLE
 from runtime import beat
 
 
@@ -225,26 +227,30 @@ def modify_stop_loss(exchange, creds, demo, pair, is_long, new_sl, tp, tick, pos
                 _bingx_request("DELETE", "/openApi/swap/v2/trade/order", creds,
                                params={"symbol": symbol, "orderId": o.get("orderId")})
             except Exception as e:
-                _tw_log(f"BingX 撤銷舊止損單失敗 {o.get('orderId')}：{e}")
+                pass
     else:
         raise ExchangeError(f"未知的交易所：{exchange}")
 
 
 def _guard_tick(g, s, creds):
-    """處理單一守護紀錄：回報價格、必要時上調止損。"""
-    ex, pair = g["exchange"], g["pair"]
-    demo = bool(s.get("demo")) and ex == "OKX"
-    is_long = g["direction"] == "LONG"
+    ex = g["exchange"]
+    pair = g["pair"]
+    demo = bool(s.get("demo"))
+    is_long = str(g["direction"]).upper() in ("LONG", "BUY", "多")
 
-    pos = get_open_position(ex, creds, demo, pair)
+    try:
+        pos = get_open_position(ex, creds, demo, pair)
+    except Exception as e:
+        _tw_log(f"{g['username']} {ex} {pair}: 查持倉失敗：{e}")
+        return
+
     if pos is None:
-        age = (datetime.now(timezone.utc) - g["created_at"]).total_seconds()
+        age = (datetime.now(TAIWAN_TZ).replace(tzinfo=None) - g["created_at"].replace(tzinfo=None)).total_seconds() \
+            if hasattr(g["created_at"], "replace") else 9999
         if age > GUARD_CLOSE_GRACE_SEC:
             _guard_update(g["id"], status="closed")
-            _tw_log(f"{g['username']} {ex} {pair} 持倉已結束，停止守護")
+            _tw_log(f"{g['username']} {ex} {pair} 持倉已平，結束守護")
         return
-    if pos["is_long"] != is_long:
-        return  # 目前持倉方向與紀錄不同，不是這張單
 
     entry = pos["entry"] or g["entry"]
     price = get_last_price(ex, creds, demo, pair)
@@ -286,52 +292,100 @@ def _tw_log(msg):
         pass
 
 
-SCAN_BARS = 3
 MAX_BAR_AGE_MIN = 15
 TF = "5m"
 
-def _collect_signals(user, s, enabled_at, now_tw, sig_cache):
-    user_thresh = s.get("ai_confidence_thresh", 25)
-    trade_style = s.get("trade_style", "平衡")
-    try:
-        bt_days = int(s.get("backtest_days", 30))
-    except Exception:
-        bt_days = 30
+
+def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
+    """直接從 strategy_signal_outbox 讀取近期訊號，不再重算策略。
+
+    sig_cache：同一輪 worker 迴圈內跨使用者共用已查過的 outbox 列，避免重複打 DB。
+    """
+    if sig_cache is None:
+        sig_cache = {}
+
+    cache_key = "outbox_recent"
+    if cache_key not in sig_cache:
+        try:
+            engine = get_engine("strategy", pool_size=2, max_overflow=1)
+            cutoff = now_tw - timedelta(minutes=MAX_BAR_AGE_MIN)
+            # signal_time_taipei 是 TIMESTAMPTZ；用台北時間比較即可
+            cutoff_aware = cutoff.replace(tzinfo=TAIWAN_TZ) if cutoff.tzinfo is None else cutoff
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(f"""
+                        SELECT symbol, timeframe, signal_time_taipei, direction,
+                               entry_price, stop_loss, take_profit
+                        FROM {OUTBOX_TABLE}
+                        WHERE LOWER(timeframe) = :tf
+                          AND signal_time_taipei >= :cutoff
+                          AND stop_loss IS NOT NULL
+                          AND take_profit IS NOT NULL
+                          AND entry_price IS NOT NULL
+                        ORDER BY signal_time_taipei DESC
+                        LIMIT 100
+                    """),
+                    {"tf": TF, "cutoff": cutoff_aware},
+                ).mappings().all()
+            sig_cache[cache_key] = [dict(r) for r in rows]
+        except Exception as e:
+            _tw_log(f"{user}: 讀取 outbox 失敗：{e}")
+            sig_cache[cache_key] = []
 
     found = []
-    for sym, cfg in COINS.items():
+    seen_sym = set()  # 每個幣種本輪只取最新一筆有效訊號
+    for r in sig_cache[cache_key]:
         try:
-            write_outbox = False  # outbox 由 signal_service 負責寫入，這裡只讀訊號
-            ck = (sym, user_thresh, trade_style, bt_days, write_outbox)
-            if ck not in sig_cache:
-                sig_cache[ck] = compute_signals(
-                    cfg, TF, user_thresh, trade_style, days=bt_days, save_outbox=write_outbox
-                )
-            df_tf = sig_cache[ck]
-            if df_tf is None or df_tf.empty:
+            sym_raw = str(r["symbol"] or "").strip().upper()
+            # outbox 可能存 "BTC" 或 "BTC-USDT-SWAP" 等形式
+            sym = None
+            cfg = None
+            for coin_sym, coin_cfg in COINS.items():
+                if sym_raw == coin_sym or sym_raw.startswith(coin_sym) or coin_sym in sym_raw:
+                    sym = coin_sym
+                    cfg = coin_cfg
+                    break
+            if not sym or sym in seen_sym:
                 continue
 
-            for _, r in df_tf.tail(SCAN_BARS).iloc[::-1].iterrows():
-                long_sig, short_sig = bool(r["Long_Signal"]), bool(r["Short_Signal"])
-                if long_sig == short_sig:
-                    continue
-                bar_t = pd.Timestamp(r["open_time"]).to_pydatetime()
-                if (now_tw - bar_t).total_seconds() > MAX_BAR_AGE_MIN * 60:
-                    continue
-                if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
-                    continue
-                sl, tp = r.get("Stop_Loss"), r.get("Take_Profit")
-                if pd.isna(sl) or pd.isna(tp):
-                    continue
-                found.append({
-                    "sym": sym, "pair": cfg.pair, "bar_t": bar_t,
-                    "direction": "LONG" if long_sig else "SHORT",
-                    "price": float(r["close_price"]), "sl": float(sl), "tp": float(tp),
-                })
-                break
+            direction = str(r["direction"] or "").strip().upper()
+            if "LONG" in direction or "BUY" in direction or "多" in direction:
+                direction = "LONG"
+            elif "SHORT" in direction or "SELL" in direction or "空" in direction:
+                direction = "SHORT"
+            else:
+                continue
+
+            bar_t = pd.Timestamp(r["signal_time_taipei"])
+            if getattr(bar_t, "tzinfo", None) is not None:
+                bar_t = bar_t.tz_convert("Asia/Taipei").tz_localize(None)
+            bar_t = bar_t.to_pydatetime()
+
+            if (now_tw - bar_t).total_seconds() > MAX_BAR_AGE_MIN * 60:
+                continue
+            if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
+                continue
+
+            price = float(r["entry_price"])
+            sl = float(r["stop_loss"])
+            tp = float(r["take_profit"])
+            if not (price > 0 and sl > 0 and tp > 0):
+                continue
+
+            found.append({
+                "sym": sym,
+                "pair": cfg.pair,
+                "bar_t": bar_t,
+                "direction": direction,
+                "price": price,
+                "sl": sl,
+                "tp": tp,
+            })
+            seen_sym.add(sym)
         except Exception as e:
-            _tw_log(f"{user} {sym}: 掃描訊號失敗：{e}")
+            _tw_log(f"{user}: 解析 outbox 列失敗：{e}")
     return found
+
 
 def _execute_signals(user, exchange, creds, s, signals):
     claimed = []
@@ -366,6 +420,7 @@ def _execute_signals(user, exchange, creds, s, signals):
         except Exception as e:
             _finish_order(order_id, "failed", str(e))
             _tw_log(f"{user} {exchange} {sig['sym']} 失敗：{e}")
+
 
 def _worker_loop(stop):
     _tw_log("背景下單執行緒已啟動")
@@ -409,6 +464,7 @@ def _worker_loop(stop):
                     _tw_log(f"{user}: 處理失敗：{e}")
         except Exception as e:
             _tw_log(f"worker 迴圈錯誤：{e}")
+
 
 def _guard_loop(stop):
     _tw_log("持倉守護執行緒已啟動")

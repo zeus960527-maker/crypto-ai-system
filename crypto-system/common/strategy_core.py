@@ -9,7 +9,6 @@
   大波動：順勢大波段（止損寬、止盈遠、觀察期長、趨勢延伸止盈）
 兩種各自有獨立的 AI 止損/止盈/進場模型，各自獨立「一波一單」，所以大波段進行中仍可出現小波動訊號。
 """
-import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -142,89 +141,71 @@ _SAVED_LOCK = threading.Lock()
 
 
 # 寫入 outbox 規則：
-#   - 最近 OUTBOX_MAX_AGE_HOURS 內 → status='pending'（會發 Discord / 可下單）
-#   - 更早的歷史訊號 → 一次補齊，status='sent'（圖表可顯示，絕對不通知、不下單）
-OUTBOX_MAX_AGE_HOURS = 1
-OUTBOX_MAX_BARS = 12  # 最近區間內最多寫幾根，避免同一次掃描灌太多 pending
-# 只掃描最新 N 根「已收盤」K 棒的訊號（0 = 關閉，沿用舊行為：近 1 小時 pending + 更早歷史補齊為 sent）。
-# 模型訓練與指標仍需要完整歷史資料，這個設定只限制「哪些 K 棒的訊號會被寫入 outbox / 通知 / 下單」。
-SCAN_LATEST_BARS = int(os.getenv("SCAN_LATEST_BARS", "20") or 0)
+#   - 只掃描「最新 OUTBOX_SCAN_BARS 根已收盤 K 線」，其中出現的訊號 → status='pending'（發 Discord / 可下單）
+#   - 更早的歷史 K 線一律不寫入、不通知、不下單
+#   - 若這幾根 K 線已過期（代表 K 線資料沒有更新），整批不寫入，避免用舊資料觸發通知/下單
+OUTBOX_SCAN_BARS = 3
 
 
 def save_all_signals_to_outbox(symbol, tf, view_df):
-    """把訊號寫入 outbox：
-    - 最近 1 小時內：pending（Discord + 下單）
-    - 更早的歷史：一次補齊為 sent（只給圖表用，不通知）
+    """只檢查最新 OUTBOX_SCAN_BARS 根「已收盤」K 線有沒有訊號，有就寫入 outbox（pending）。
     已存在的列不重複寫（ON CONFLICT DO NOTHING）。
     """
     try:
-        scan_df = view_df
-        if SCAN_LATEST_BARS > 0:
-            # 只看最新 N 根已收盤 K 棒（多取 2 根給未收盤的那根留空間，避免對整份歷史逐根判斷）
-            tail = view_df.tail(SCAN_LATEST_BARS + 2)
-            tail = tail[[_is_bar_closed(t, tf) for t in tail["open_time"]]]
-            scan_df = tail.tail(SCAN_LATEST_BARS)
-        sigs = scan_df[scan_df["Long_Signal"] | scan_df["Short_Signal"]].copy()
+        if view_df is None or view_df.empty:
+            return
+        tf_l = str(tf).lower()
+        step = pd.Timedelta(TF_STEP.get(tf_l, "5min"))
+
+        df_sorted = view_df.sort_values("open_time")
+        # 只需檢查尾端幾根：先剔除尚未收盤的那一根，再取最新 N 根
+        tail = df_sorted.tail(OUTBOX_SCAN_BARS + 2)
+        closed_mask = [_is_bar_closed(t, tf_l) for t in tail["open_time"]]
+        latest = tail[closed_mask].tail(OUTBOX_SCAN_BARS).copy()
+        if latest.empty:
+            return
+
+        # 資料過期保護：最新一根已收盤 K 線應該就在「現在」附近
+        now_tw = pd.Timestamp(datetime.now(TAIWAN_TZ).replace(tzinfo=None))
+        newest_open = pd.Timestamp(latest["open_time"].iloc[-1])
+        if getattr(newest_open, "tzinfo", None) is not None:
+            newest_open = newest_open.tz_convert("Asia/Taipei").tz_localize(None)
+        if newest_open < now_tw - step * (OUTBOX_SCAN_BARS + 1):
+            _log(f"K 線資料過期：{symbol} {tf_l} 最新已收盤 K 線為 {newest_open}，略過本輪訊號寫入",
+                 tag=symbol.lower())
+            return
+
+        sigs = latest[latest["Long_Signal"] | latest["Short_Signal"]]
         sigs = sigs[sigs["Stop_Loss"].notna() & sigs["Take_Profit"].notna()]
         if sigs.empty:
             return
-
-        # 只保留已收盤的 K 線
-        closed_mask = [_is_bar_closed(t, tf) for t in sigs["open_time"]]
-        sigs = sigs[closed_mask]
-        if sigs.empty:
-            return
-
-        now_tw = pd.Timestamp(datetime.now(TAIWAN_TZ).replace(tzinfo=None))
-        cutoff = now_tw - pd.Timedelta(hours=OUTBOX_MAX_AGE_HOURS)
-        open_ts = pd.to_datetime(sigs["open_time"])
-        if getattr(open_ts.dt, "tz", None) is not None:
-            open_ts = open_ts.dt.tz_convert("Asia/Taipei").dt.tz_localize(None)
-        sigs = sigs.copy()
-        sigs["_open_ts"] = open_ts
-
-        if SCAN_LATEST_BARS > 0:
-            # 最新 N 根內的訊號全部視為「新訊號」（pending），不再補寫更早的歷史
-            recent = sigs.sort_values("open_time").tail(OUTBOX_MAX_BARS)
-            historical = sigs.iloc[0:0]
-        else:
-            recent = sigs[sigs["_open_ts"] >= cutoff].sort_values("open_time").tail(OUTBOX_MAX_BARS)
-            historical = sigs[sigs["_open_ts"] < cutoff]
 
         with _SAVED_LOCK:
             if len(_SAVED_CACHE) > 10000:
                 _SAVED_CACHE.clear()
 
-        def _build_rows(part, status):
-            rows, keys = [], []
-            tf_l = str(tf).lower()
-            for _, r in part.iterrows():
-                t0 = pd.Timestamp(r["open_time"])
-                if getattr(t0, "tzinfo", None) is not None:
-                    t0 = t0.tz_convert("Asia/Taipei").tz_localize(None)
-                cache_key = (symbol, tf_l, t0, status)
-                if cache_key in _SAVED_CACHE:
-                    continue
-                price = r["Sig_Price"] if pd.notna(r.get("Sig_Price")) else r["close_price"]
-                wave = r.get("Wave_Size")
-                t0_aware = t0.to_pydatetime().replace(tzinfo=TAIWAN_TZ)
-                rows.append({
-                    "sym": symbol, "tf": tf_l,
-                    "t0": t0_aware,
-                    "cot": t0_aware,
-                    "d": "LONG" if bool(r["Long_Signal"]) else "SHORT",
-                    "e": float(price), "sl": float(r["Stop_Loss"]), "tp": float(r["Take_Profit"]),
-                    "w": wave if wave in (WAVE_SMALL, WAVE_LARGE) else None,
-                    "st": status,
-                })
-                keys.append(cache_key)
-            return rows, keys
-
-        recent_rows, recent_keys = _build_rows(recent, "pending")
-        hist_rows, hist_keys = _build_rows(historical, "sent")
-        all_rows = recent_rows + hist_rows
-        all_keys = recent_keys + hist_keys
-        if not all_rows:
+        rows, keys = [], []
+        for _, r in sigs.iterrows():
+            t0 = pd.Timestamp(r["open_time"])
+            if getattr(t0, "tzinfo", None) is not None:
+                t0 = t0.tz_convert("Asia/Taipei").tz_localize(None)
+            cache_key = (symbol, tf_l, t0, "pending")
+            if cache_key in _SAVED_CACHE:
+                continue
+            price = r["Sig_Price"] if pd.notna(r.get("Sig_Price")) else r["close_price"]
+            wave = r.get("Wave_Size")
+            t0_aware = t0.to_pydatetime().replace(tzinfo=TAIWAN_TZ)
+            rows.append({
+                "sym": symbol, "tf": tf_l,
+                "t0": t0_aware,
+                "cot": t0_aware,
+                "d": "LONG" if bool(r["Long_Signal"]) else "SHORT",
+                "e": float(price), "sl": float(r["Stop_Loss"]), "tp": float(r["Take_Profit"]),
+                "w": wave if wave in (WAVE_SMALL, WAVE_LARGE) else None,
+                "st": "pending",
+            })
+            keys.append(cache_key)
+        if not rows:
             return
 
         with _engine().begin() as conn:
@@ -236,15 +217,12 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
                     VALUES (:sym, :tf, :t0, :cot, :d, :e, :sl, :tp, :w, :st)
                     ON CONFLICT DO NOTHING
                 """),
-                all_rows,
+                rows,
             )
         with _SAVED_LOCK:
-            _SAVED_CACHE.update(all_keys)
-        if recent_rows or hist_rows:
-            _log(
-                f"outbox 寫入 {symbol}: pending={len(recent_rows)} sent(歷史補齊)={len(hist_rows)}",
-                tag=symbol.lower(),
-            )
+            _SAVED_CACHE.update(keys)
+        _log(f"outbox 寫入 {symbol}: 最新 {OUTBOX_SCAN_BARS} 根 K 線內新增 pending={len(rows)}",
+             tag=symbol.lower())
     except Exception as e:
         _log(f"寫入 {OUTBOX_TABLE} 失敗：{e}", tag=symbol.lower())
 

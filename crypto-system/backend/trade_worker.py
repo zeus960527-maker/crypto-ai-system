@@ -227,30 +227,26 @@ def modify_stop_loss(exchange, creds, demo, pair, is_long, new_sl, tp, tick, pos
                 _bingx_request("DELETE", "/openApi/swap/v2/trade/order", creds,
                                params={"symbol": symbol, "orderId": o.get("orderId")})
             except Exception as e:
-                pass
+                _tw_log(f"BingX 撤銷舊止損單失敗 {o.get('orderId')}：{e}")
     else:
         raise ExchangeError(f"未知的交易所：{exchange}")
 
 
 def _guard_tick(g, s, creds):
-    ex = g["exchange"]
-    pair = g["pair"]
-    demo = bool(s.get("demo"))
-    is_long = str(g["direction"]).upper() in ("LONG", "BUY", "多")
+    """處理單一守護紀錄：回報價格、必要時上調止損。"""
+    ex, pair = g["exchange"], g["pair"]
+    demo = bool(s.get("demo")) and ex == "OKX"
+    is_long = g["direction"] == "LONG"
 
-    try:
-        pos = get_open_position(ex, creds, demo, pair)
-    except Exception as e:
-        _tw_log(f"{g['username']} {ex} {pair}: 查持倉失敗：{e}")
-        return
-
+    pos = get_open_position(ex, creds, demo, pair)
     if pos is None:
-        age = (datetime.now(TAIWAN_TZ).replace(tzinfo=None) - g["created_at"].replace(tzinfo=None)).total_seconds() \
-            if hasattr(g["created_at"], "replace") else 9999
+        age = (datetime.now(timezone.utc) - g["created_at"]).total_seconds()
         if age > GUARD_CLOSE_GRACE_SEC:
             _guard_update(g["id"], status="closed")
-            _tw_log(f"{g['username']} {ex} {pair} 持倉已平，結束守護")
+            _tw_log(f"{g['username']} {ex} {pair} 持倉已結束，停止守護")
         return
+    if pos["is_long"] != is_long:
+        return  # 目前持倉方向與紀錄不同，不是這張單
 
     entry = pos["entry"] or g["entry"]
     price = get_last_price(ex, creds, demo, pair)
@@ -292,13 +288,16 @@ def _tw_log(msg):
         pass
 
 
-MAX_BAR_AGE_MIN = 15
+# 只下「剛出來」的訊號：K 線收盤後最多再等這麼久（分鐘）
+# 5m 策略：signal_time = 該根 K 開盤時間，收盤後約 0～6 分鐘內都算「剛出」
+MAX_BAR_AGE_MIN = 6
 TF = "5m"
 
 
 def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
-    """直接從 strategy_signal_outbox 讀取近期訊號，不再重算策略。
+    """直接從 strategy_signal_outbox 讀取「剛出現」的訊號，不再重算策略。
 
+    只取最近 MAX_BAR_AGE_MIN 分鐘內的訊號；過期一律不下單。
     sig_cache：同一輪 worker 迴圈內跨使用者共用已查過的 outbox 列，避免重複打 DB。
     """
     if sig_cache is None:
@@ -315,15 +314,15 @@ def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
                 rows = conn.execute(
                     text(f"""
                         SELECT symbol, timeframe, signal_time_taipei, direction,
-                               entry_price, stop_loss, take_profit
+                               entry_price, stop_loss, take_profit, created_at
                         FROM {OUTBOX_TABLE}
                         WHERE LOWER(timeframe) = :tf
                           AND signal_time_taipei >= :cutoff
                           AND stop_loss IS NOT NULL
                           AND take_profit IS NOT NULL
                           AND entry_price IS NOT NULL
-                        ORDER BY signal_time_taipei DESC
-                        LIMIT 100
+                        ORDER BY signal_time_taipei DESC, created_at DESC
+                        LIMIT 50
                     """),
                     {"tf": TF, "cutoff": cutoff_aware},
                 ).mappings().all()
@@ -361,7 +360,12 @@ def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
                 bar_t = bar_t.tz_convert("Asia/Taipei").tz_localize(None)
             bar_t = bar_t.to_pydatetime()
 
-            if (now_tw - bar_t).total_seconds() > MAX_BAR_AGE_MIN * 60:
+            # 訊號時間 = K 線開盤時間；收盤後超過 MAX_BAR_AGE_MIN 就不下
+            age_sec = (now_tw - bar_t).total_seconds()
+            if age_sec > MAX_BAR_AGE_MIN * 60:
+                continue
+            # 尚未收盤的當根（理論上 outbox 不該寫，防呆）
+            if age_sec < 0:
                 continue
             if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
                 continue
@@ -385,7 +389,6 @@ def _collect_signals(user, s, enabled_at, now_tw, sig_cache=None):
         except Exception as e:
             _tw_log(f"{user}: 解析 outbox 列失敗：{e}")
     return found
-
 
 def _execute_signals(user, exchange, creds, s, signals):
     claimed = []
@@ -420,7 +423,6 @@ def _execute_signals(user, exchange, creds, s, signals):
         except Exception as e:
             _finish_order(order_id, "failed", str(e))
             _tw_log(f"{user} {exchange} {sig['sym']} 失敗：{e}")
-
 
 def _worker_loop(stop):
     _tw_log("背景下單執行緒已啟動")
@@ -464,7 +466,6 @@ def _worker_loop(stop):
                     _tw_log(f"{user}: 處理失敗：{e}")
         except Exception as e:
             _tw_log(f"worker 迴圈錯誤：{e}")
-
 
 def _guard_loop(stop):
     _tw_log("持倉守護執行緒已啟動")

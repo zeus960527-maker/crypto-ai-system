@@ -9,6 +9,7 @@
   大波動：順勢大波段（止損寬、止盈遠、觀察期長、趨勢延伸止盈）
 兩種各自有獨立的 AI 止損/止盈/進場模型，各自獨立「一波一單」，所以大波段進行中仍可出現小波動訊號。
 """
+import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -145,6 +146,9 @@ _SAVED_LOCK = threading.Lock()
 #   - 更早的歷史訊號 → 一次補齊，status='sent'（圖表可顯示，絕對不通知、不下單）
 OUTBOX_MAX_AGE_HOURS = 1
 OUTBOX_MAX_BARS = 12  # 最近區間內最多寫幾根，避免同一次掃描灌太多 pending
+# 只掃描最新 N 根「已收盤」K 棒的訊號（0 = 關閉，沿用舊行為：近 1 小時 pending + 更早歷史補齊為 sent）。
+# 模型訓練與指標仍需要完整歷史資料，這個設定只限制「哪些 K 棒的訊號會被寫入 outbox / 通知 / 下單」。
+SCAN_LATEST_BARS = int(os.getenv("SCAN_LATEST_BARS", "20") or 0)
 
 
 def save_all_signals_to_outbox(symbol, tf, view_df):
@@ -154,7 +158,13 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
     已存在的列不重複寫（ON CONFLICT DO NOTHING）。
     """
     try:
-        sigs = view_df[view_df["Long_Signal"] | view_df["Short_Signal"]].copy()
+        scan_df = view_df
+        if SCAN_LATEST_BARS > 0:
+            # 只看最新 N 根已收盤 K 棒（多取 2 根給未收盤的那根留空間，避免對整份歷史逐根判斷）
+            tail = view_df.tail(SCAN_LATEST_BARS + 2)
+            tail = tail[[_is_bar_closed(t, tf) for t in tail["open_time"]]]
+            scan_df = tail.tail(SCAN_LATEST_BARS)
+        sigs = scan_df[scan_df["Long_Signal"] | scan_df["Short_Signal"]].copy()
         sigs = sigs[sigs["Stop_Loss"].notna() & sigs["Take_Profit"].notna()]
         if sigs.empty:
             return
@@ -173,8 +183,13 @@ def save_all_signals_to_outbox(symbol, tf, view_df):
         sigs = sigs.copy()
         sigs["_open_ts"] = open_ts
 
-        recent = sigs[sigs["_open_ts"] >= cutoff].sort_values("open_time").tail(OUTBOX_MAX_BARS)
-        historical = sigs[sigs["_open_ts"] < cutoff]
+        if SCAN_LATEST_BARS > 0:
+            # 最新 N 根內的訊號全部視為「新訊號」（pending），不再補寫更早的歷史
+            recent = sigs.sort_values("open_time").tail(OUTBOX_MAX_BARS)
+            historical = sigs.iloc[0:0]
+        else:
+            recent = sigs[sigs["_open_ts"] >= cutoff].sort_values("open_time").tail(OUTBOX_MAX_BARS)
+            historical = sigs[sigs["_open_ts"] < cutoff]
 
         with _SAVED_LOCK:
             if len(_SAVED_CACHE) > 10000:

@@ -83,9 +83,57 @@ def _upsert_sql(table):
     """
 
 
-def _rows(tf, ohlcv):
+# 各表 open_time 欄位型別快取：True=存毫秒整數，False=存 timestamptz
+_open_time_is_ms = {}
+
+
+def _detect_open_time_ms(table):
+    """偵測資料表 open_time 是 BIGINT(ms) 還是 TIMESTAMPTZ。"""
+    if table in _open_time_is_ms:
+        return _open_time_is_ms[table]
+    is_ms = True
+    try:
+        with _conn() as c, c.cursor() as cur:
+            cur.execute(
+                """
+                SELECT data_type FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = %s AND column_name = 'open_time'
+                """,
+                (table,),
+            )
+            r = cur.fetchone()
+            if r and r[0] in ("timestamp with time zone", "timestamp without time zone", "timestamp"):
+                is_ms = False
+    except Exception as e:
+        _log(f"偵測 {table}.open_time 型別失敗，預設用毫秒：{e}")
+    _open_time_is_ms[table] = is_ms
+    _log(f"{table}.open_time 型別：{'BIGINT/ms' if is_ms else 'TIMESTAMPTZ'}")
+    return is_ms
+
+
+def _as_ms(value):
+    """把 DB 回傳的 open_time（可能是 int ms 或 datetime）轉成 ccxt 可用的毫秒。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = int(value)
+        # 若誤存成秒級時間戳，放大成毫秒
+        return v if v > 10_000_000_000 else v * 1000
+    if hasattr(value, "timestamp"):
+        return int(value.timestamp() * 1000)
+    return None
+
+
+def _rows(tf, ohlcv, as_ms=True):
     # (timeframe, open_time, open, high, low, close, volume)
-    return [(tf, c[0], c[1], c[2], c[3], c[4], c[5]) for c in ohlcv]
+    from datetime import datetime, timezone
+    rows = []
+    for c in ohlcv:
+        ot = c[0]
+        if not as_ms:
+            ot = datetime.fromtimestamp(int(c[0]) / 1000.0, tz=timezone.utc)
+        rows.append((tf, ot, c[1], c[2], c[3], c[4], c[5]))
+    return rows
 
 
 def _last_open_time(table, tf):
@@ -102,11 +150,13 @@ def _write(table, rows):
 
 
 def _catch_up(exchange, ccxt_symbol, table, label, tf, stop):
-    """歷史斷點回補：從資料庫最後一根往後抓到最新，逐批寫入。回傳最後一根 open_time。"""
-    since = _last_open_time(table, tf)
+    """歷史斷點回補：從資料庫最後一根往後抓到最新，逐批寫入。回傳最後一根 open_time（毫秒）。"""
+    as_ms = _detect_open_time_ms(table)
+    since_raw = _last_open_time(table, tf)
+    since = _as_ms(since_raw)
     last_seen = since
     total = 0
-    _log(f"[{label}-{tf}] 開始回補，起點: {since}")
+    _log(f"[{label}-{tf}] 開始回補，起點: {since_raw} (ms={since})")
     while not stop.is_set():
         params = {"symbol": ccxt_symbol, "timeframe": tf, "limit": 300}
         if since:
@@ -118,7 +168,7 @@ def _catch_up(exchange, ccxt_symbol, table, label, tf, stop):
             break
         if not ohlcv:
             break
-        rows = _rows(tf, ohlcv)  # 第一根可能與起點重複，upsert 是冪等的，不需特別處理
+        rows = _rows(tf, ohlcv, as_ms=as_ms)
         _write(table, rows)
         total += len(rows)
         last_seen = ohlcv[-1][0]
@@ -143,21 +193,23 @@ def _pair_loop(sym, tf, stop):
     last_log = 0.0
     fail = 0
     caught_up = False
+    as_ms = True
 
     while not stop.is_set():
         try:
             if not caught_up:
+                as_ms = _detect_open_time_ms(table)
                 last_open = _catch_up(exchange, ccxt_symbol, table, sym, tf, stop)
                 caught_up = True
             params = {"symbol": ccxt_symbol, "timeframe": tf, "limit": 10}
             if last_open:
-                params["since"] = last_open
+                params["since"] = _as_ms(last_open)
             ohlcv = exchange.fetch_ohlcv(**params)
             if ohlcv:
-                _write(table, _rows(tf, ohlcv))
+                _write(table, _rows(tf, ohlcv, as_ms=as_ms))
                 last_open = ohlcv[-1][0]
                 if time.time() - last_log >= LOG_EVERY_SEC:
-                    _log(f"[{sym}-{tf}] 同步中 | 最新收盤價: {ohlcv[-1][4]:,.2f}")
+                    _log(f"[{sym}-{tf}] 同步中 | 最新收盤價: {ohlcv[-1][4]:,.2f} | open_time={ohlcv[-1][0]}")
                     last_log = time.time()
             fail = 0
             beat(name)
@@ -169,6 +221,7 @@ def _pair_loop(sym, tf, stop):
                 _log(f"[{sym}-{tf}] ⚠️ 同步失敗（第 {fail} 次）: {e}")
             if isinstance(e, psycopg2.Error):
                 caught_up = False  # DB 出事後重新從資料庫確認起點
+                _open_time_is_ms.pop(table, None)
         except Exception as e:
             fail += 1
             wait = min(5 * fail, 60)

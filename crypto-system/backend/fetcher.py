@@ -322,6 +322,7 @@ def run(stop):
             threads.append(t)
             stop.wait(0.3)  # 錯開啟動，避免瞬間同時打 OKX
     _log(f"K 線抓取服務已啟動：{len(threads)} 條執行緒")
-    # 服務級心跳：main.py watchdog 檢查的是 "fetcher"，各週期執行緒只會 beat "fetcher:BTC:5m" 等名稱
+    # 服務級心跳：啟動當下先打一槍，之後每 5 秒一次（與各週期回補/同步無關）
+    beat("fetcher")
     while not stop.wait(5):
         beat("fetcher")

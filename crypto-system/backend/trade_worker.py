@@ -487,6 +487,8 @@ def _worker_loop(stop):
         f"背景下單執行緒已啟動：直接讀取 strategy_signal_outbox，"
         f"每 {TRADE_POLL_INTERVAL_SEC:g} 秒檢查一次，訊號最長 {MAX_BAR_AGE_MIN:g} 分鐘"
     )
+    beat("trader")
+    beat("trade_worker")
     while not stop.is_set():
         if stop.wait(TRADE_POLL_INTERVAL_SEC):
             break
@@ -544,6 +546,8 @@ def _worker_loop(stop):
 
 def _guard_loop(stop):
     _tw_log("持倉守護執行緒已啟動")
+    beat("trader")
+    beat("position_guard")
     while not stop.is_set():
         if stop.wait(GUARD_INTERVAL_SEC):
             break

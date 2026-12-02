@@ -39,22 +39,41 @@ def _writer_settings():
 
 
 def _latest_closed_bar(cfg):
-    """讀取最新已收盤 5m K 線時間；同一根 K 線只觸發一次模型評估。"""
+    """讀取最新已收盤 5m K 線時間；同一根 K 線只觸發一次模型評估。
+
+    open_time 可能是 BIGINT 毫秒或 TIMESTAMPTZ，兩種都要能處理。
+    """
     engine = get_engine("strategy", pool_size=2, max_overflow=1)
-    closed_before_ms = int((datetime.now(timezone.utc).timestamp() * 1000) // 300000 * 300000 - 300000)
     with engine.connect() as conn:
         value = conn.execute(text(f"""
             SELECT MAX(open_time) FROM {cfg.table}
-            WHERE timeframe='5m' AND open_time <= :cutoff
-        """), {"cutoff": closed_before_ms}).scalar()
+            WHERE timeframe='5m'
+        """)).scalar()
     if value is None:
         return None
-    return datetime.fromtimestamp(float(value) / 1000.0, tz=timezone.utc)
+    # BIGINT 毫秒
+    if isinstance(value, (int, float)):
+        ms = float(value)
+        if ms < 10_000_000_000:  # 誤存成秒
+            ms *= 1000
+        bar_open = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    else:
+        # datetime / Timestamp
+        bar_open = value
+        if getattr(bar_open, "tzinfo", None) is None:
+            bar_open = bar_open.replace(tzinfo=timezone.utc)
+        else:
+            bar_open = bar_open.astimezone(timezone.utc)
+    # 尚未收盤的當根不計（5m + 一點緩衝）
+    if bar_open + timedelta(minutes=5, seconds=15) > datetime.now(timezone.utc):
+        bar_open = bar_open - timedelta(minutes=5)
+    return bar_open
 
 
 def run(stop):
     _log(f"訊號掃描服務已啟動（每 {SIGNAL_INTERVAL_SEC:.0f} 秒輪詢；每根已收盤 K 線僅評估一次）")
     last_evaluated = {}
+    beat("signals")  # 啟動當下先打一槍，避免訓練模型期間被 watchdog 誤殺
     while not stop.is_set():
         s = _writer_settings()
         thresh = max(70, int(s.get("ai_confidence_thresh", 70)))
@@ -66,15 +85,18 @@ def run(stop):
         for sym, cfg in COINS.items():
             if stop.is_set():
                 break
+            beat("signals")  # 每個幣種前後都打，長時間 train 不會被判定逾時
             try:
                 closed_bar = _latest_closed_bar(cfg)
                 if closed_bar is None or last_evaluated.get(sym) == closed_bar:
                     continue
+                _log(f"{sym} 開始評估收盤 K 線：{closed_bar.isoformat()}")
                 compute_signals(cfg, SIGNAL_TF, thresh, style, days=days,
                                 save_outbox=True, apply_outbox_memory=False)
                 last_evaluated[sym] = closed_bar
                 _log(f"{sym} 已評估新收盤 K 線：{closed_bar.isoformat()}")
             except Exception as e:
                 _log(f"{sym} 掃描失敗：{e!r}")
+            beat("signals")
         beat("signals")
         stop.wait(SIGNAL_INTERVAL_SEC)

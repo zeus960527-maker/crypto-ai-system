@@ -129,10 +129,13 @@ def main():
         t.start()
     log(f"後端已啟動，服務：{', '.join(wanted)}")
 
-    watchdog_after = max(120, int(get_config("HEARTBEAT_STALE_EXIT_SEC", "240")))
+    # signals 首次訓練模型可能超過數分鐘；fetcher 回補也可能較久。
+    # 預設放寬到 15 分鐘，並接受服務名前綴／別名，避免誤殺仍在工作的行程。
+    watchdog_after = max(300, int(get_config("HEARTBEAT_STALE_EXIT_SEC", "900")))
+    # 啟動寬限期：服務剛起來時允許較長時間還沒有心跳
+    startup_grace_sec = max(120, int(get_config("HEARTBEAT_STARTUP_GRACE_SEC", "300")))
+    started_at = time.time()
     required = set(wanted)
-    # 各服務可能用細項名稱 heartbeat（例如 fetcher:BTC:5m、trade_worker）。
-    # 除了精確服務名，也接受以服務名為前綴、或已知別名的心跳。
     service_aliases = {
         "fetcher": ("fetcher",),
         "signals": ("signals",),
@@ -151,13 +154,20 @@ def main():
 
     while not stop.wait(5):
         ages = runtime.snapshot()
+        uptime = time.time() - started_at
         missing_or_stale = []
         for name in required:
             age = _service_age(ages, name)
-            if age is None or age > watchdog_after:
+            if age is None:
+                # 啟動寬限期內尚無心跳：只跳過、不退出
+                if uptime < startup_grace_sec:
+                    continue
+                missing_or_stale.append(name)
+            elif age > watchdog_after:
                 missing_or_stale.append(name)
         if missing_or_stale:
             log(f"❌ 心跳逾時 {missing_or_stale}；{watchdog_after}s 未更新，主程序退出以觸發容器重啟")
+            log(f"   目前心跳快照：{ages}")
             os._exit(1)
     for t in threads:
         t.join(timeout=10)

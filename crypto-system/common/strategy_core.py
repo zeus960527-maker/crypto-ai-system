@@ -1311,7 +1311,8 @@ def filter_single_signal_per_wave(df, tf="5m"):
 def remember_and_apply_signals(view_df, tf, symbol):
     view_df = view_df.copy()
     for col, default in (("Long_Signal", False), ("Short_Signal", False), ("Sig_Price", np.nan),
-                         ("Stop_Loss", np.nan), ("Take_Profit", np.nan)):
+                         ("Stop_Loss", np.nan), ("Take_Profit", np.nan),
+                         ("Trade_Result", "非訊號")):
         if col not in view_df.columns:
             view_df[col] = default
     if "Wave_Size" not in view_df.columns:

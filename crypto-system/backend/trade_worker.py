@@ -294,7 +294,8 @@ def _tw_log(msg):
 
 TF = "5m"
 TRADE_POLL_INTERVAL_SEC = max(1.0, float(get_config("TRADE_POLL_INTERVAL_SEC", "5")))
-MAX_BAR_AGE_MIN = max(1.0, float(get_config("TRADE_SIGNAL_MAX_AGE_MIN", "15")))
+MAX_BAR_AGE_MIN = max(1.0, float(get_config("TRADE_SIGNAL_MAX_AGE_MIN", "6")))
+MAX_ENTRY_DRIFT_ATR = max(0.1, float(get_config("TRADE_MAX_ENTRY_DRIFT_ATR", "0.5")))
 _credential_warnings = set()
 _credential_warning_lock = threading.Lock()
 
@@ -338,12 +339,14 @@ def _load_outbox_signals(now_tw):
     with _signal_engine().connect() as conn:
         rows = conn.execute(text("""
             SELECT id, symbol, timeframe, candle_open_time, signal_time_taipei,
-                   direction, entry_price, stop_loss, take_profit, wave_size
+                   direction, entry_price, stop_loss, take_profit, wave_size,
+                   atr_value, tradeable
             FROM strategy_signal_outbox
             WHERE LOWER(timeframe) = :tf
               AND entry_price IS NOT NULL
               AND stop_loss IS NOT NULL
               AND take_profit IS NOT NULL
+              AND COALESCE(tradeable, TRUE) = TRUE
             ORDER BY id DESC
             LIMIT 200
         """), {"tf": TF}).mappings().all()
@@ -364,7 +367,8 @@ def _load_outbox_signals(now_tw):
             _tw_log(f"outbox 訊號 {row.get('id')} 時間格式錯誤，略過")
             latest_by_symbol[symbol] = None
             continue
-        age_sec = (now_tw - bar_t).total_seconds()
+        signal_ready_t = bar_t + timedelta(minutes=5)  # K 線收盤才可交易，年齡從收盤時計算
+        age_sec = (now_tw - signal_ready_t).total_seconds()
         if age_sec < -60 or age_sec > MAX_BAR_AGE_MIN * 60:
             latest_by_symbol[symbol] = None
             continue
@@ -402,6 +406,7 @@ def _load_outbox_signals(now_tw):
             "price": price,
             "sl": sl,
             "tp": tp,
+            "atr": float(row.get("atr_value") or 0),
             "wave_size": row.get("wave_size"),
         }
 
@@ -413,7 +418,7 @@ def _collect_signals(enabled_at, now_tw, outbox_signals):
     found = []
     for sig in outbox_signals:
         bar_t = sig["bar_t_aware"]
-        if (now_tw - bar_t).total_seconds() > MAX_BAR_AGE_MIN * 60:
+        if (now_tw - (bar_t + timedelta(minutes=5))).total_seconds() > MAX_BAR_AGE_MIN * 60:
             continue
         # 開啟自動下單前已收盤的 K 線不補單。
         if enabled_at and bar_t + timedelta(minutes=5) <= enabled_at:
@@ -425,6 +430,25 @@ def _execute_signals(user, exchange, creds, s, signals):
     claimed = []
     for sig in signals:
         try:
+            # 下單前即時報價檢查：不追價、不在現價已穿越 SL/TP 時進場。
+            demo = bool(s.get("demo", s.get("demo_trading", False)))
+            current = get_last_price(exchange, creds, demo, sig["pair"])
+            atr = float(sig.get("atr") or 0)
+            if not (current > 0 and atr > 0):
+                _tw_log(f"{user} {sig['sym']} 略過：缺少有效現價/ATR，避免無法估算追價距離")
+                continue
+            drift_atr = abs(current - float(sig["price"])) / atr
+            if drift_atr > MAX_ENTRY_DRIFT_ATR:
+                _tw_log(f"{user} {sig['sym']} 略過：現價偏離訊號 entry {drift_atr:.2f} ATR（上限 {MAX_ENTRY_DRIFT_ATR:.2f}）")
+                continue
+            if sig["direction"] == "LONG" and not (sig["sl"] < current < sig["tp"]):
+                _tw_log(f"{user} {sig['sym']} 略過：多單現價 {current} 不在 SL/TP 之間")
+                continue
+            if sig["direction"] == "SHORT" and not (sig["tp"] < current < sig["sl"]):
+                _tw_log(f"{user} {sig['sym']} 略過：空單現價 {current} 不在 TP/SL 之間")
+                continue
+            sig = dict(sig)
+            sig["price"] = current  # 以實際下單前現價作為新倉參考 entry
             oid = _claim_order(
                 user, exchange, sig["sym"], TF, sig["bar_t"], sig["direction"],
                 signal_id=sig.get("signal_id"),

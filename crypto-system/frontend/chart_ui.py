@@ -13,8 +13,7 @@ from datetime import datetime, timedelta  # noqa: F401
 from common import strategy_core as core
 from common.strategy_core import (
     OUTBOX_TABLE, TF_STEP, CoinConfig, COINS,
-    load_historical_data, calculate_indicators, build_candidate_signals,
-    train_or_get_ai_model, add_trade_signals, filter_single_signal_per_wave,
+    load_historical_data, calculate_indicators, filter_single_signal_per_wave,
     remember_and_apply_signals, fill_missing_tp_sl,
 )
 from sqlalchemy import text
@@ -27,6 +26,12 @@ def _cached_outbox_signals(symbol, tf, since_time):
 
 # 前端畫圖時，讀 outbox 走 15 秒快取，避免每次 rerun 都打資料庫
 core.set_outbox_loader(_cached_outbox_signals)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_historical_data(symbol, days):
+    cfg = COINS[symbol]
+    return load_historical_data(cfg, None, days=days)
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -66,11 +71,11 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=45, trade_style="平衡"
         "4h": df_all_tf.get("4h", pd.DataFrame()),
     }
 
+    # 前端只計算繪圖指標；AI 訊號與 SL/TP 一律以後端 outbox 為唯一來源。
     df_tf, win, dev = calculate_indicators(df_tf, tf)
-    df_tf = build_candidate_signals(df_tf, tf, higher_tf_dfs=higher_tf_dfs)
-
-    model, model_sl_reg, model_tp_reg, training_count, winning_count = train_or_get_ai_model(df_tf, f"{cfg.symbol}_{tf}")
-    df_tf = add_trade_signals(df_tf, (model, model_sl_reg, model_tp_reg), user_thresh=user_thresh, trade_style=trade_style)
+    df_tf["AI_Prob"] = np.nan
+    training_count = winning_count = 0
+    model_sl_reg = model_tp_reg = None
     view_df = df_tf.copy()
     if view_df.empty:
         return None
@@ -298,7 +303,7 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
     trade_style = s.get("trade_style", "平衡")
     bt_days = s.get("backtest_days", 30)
 
-    df = load_historical_data(cfg, None, days=max(int(bt_days) + 5, 14))
+    df = _cached_historical_data(cfg.symbol, max(int(bt_days) + 5, 14))
     if df.empty:
         st.warning("目前無法取得歷史 K 線資料。")
         return
@@ -310,8 +315,9 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
         return
 
     last_row = df_tf.iloc[-1]
-    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1], float(last_row["close_price"]), _outbox_stamp(cfg.symbol, tf), user_thresh, trade_style, bt_days)
-    bundle_key = f"_bundle_{cfg.table}_{tf}_{user_thresh}_{trade_style}_{bt_days}"
+    # 不把進行中 K 線的 close 放進簽名，避免每次報價變動都重建整個 Plotly bundle。
+    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1], _outbox_stamp(cfg.symbol, tf), user_thresh, trade_style, bt_days)
+    bundle_key = f"_bundle_{cfg.table}_{tf}"
     cached_bundle = st.session_state.get(bundle_key)
     if cached_bundle is not None and cached_bundle["sig"] == sig:
         bundle = cached_bundle["bundle"]

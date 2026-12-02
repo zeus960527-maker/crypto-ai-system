@@ -648,19 +648,24 @@ def render_auth_gate():
                     st.rerun()
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_exchange_balance(user, exchange, demo):
+    try:
+        creds = _get_exchange_creds(user, exchange)
+        return float(get_exchange_balance(exchange, creds, demo) or 0.0)
+    except Exception:
+        return 0.0
+
+
 def render_settings_popover(user):
     s = dict(DEFAULT_TRADE_SETTINGS)
     s.update(st.session_state.get("auth_settings") or {})
 
     curr_ex = s.get("exchange", "OKX")
     max_bal_limit = 10000.0
-    try:
-        creds_tmp = _get_exchange_creds(user, curr_ex)
-        bal_tmp = get_exchange_balance(curr_ex, creds_tmp, s.get("demo", False))
-        if bal_tmp > 0:
-            max_bal_limit = float(bal_tmp)
-    except Exception:
-        pass
+    bal_tmp = _cached_exchange_balance(user, curr_ex, bool(s.get("demo", False)))
+    if bal_tmp > 0:
+        max_bal_limit = float(bal_tmp)
 
     with st.popover("⚙️ 系統與策略設定", help="選擇交易所、設定金鑰、智慧停損與 AI 參數"):
         st.markdown(f"**👤 帳號：{user}**")

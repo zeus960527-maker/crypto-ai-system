@@ -90,6 +90,10 @@ def main():
         log("⚠️ APP_SECRET_KEY 未設定或少於 16 字元：自動下單無法解開使用者的交易所金鑰，trader 不啟動")
         wanted.remove("trader")
 
+    if "notifier" in wanted and not get_config("DISCORD_WEBHOOK_URL"):
+        log("ℹ️ 未設定 DISCORD_WEBHOOK_URL：略過 notifier，不列入健康檢查")
+        wanted.remove("notifier")
+
     stop = threading.Event()
 
     def _shutdown(signum, _frame):
@@ -125,8 +129,16 @@ def main():
         t.start()
     log(f"後端已啟動，服務：{', '.join(wanted)}")
 
-    while not stop.wait(1):
-        pass
+    watchdog_after = max(120, int(get_config("HEARTBEAT_STALE_EXIT_SEC", "240")))
+    required = set(wanted)
+    while not stop.wait(5):
+        ages = runtime.snapshot()
+        now = time.time()
+        missing_or_stale = [name for name in required
+                            if name not in ages or ages[name] > watchdog_after]
+        if missing_or_stale:
+            log(f"❌ 心跳逾時 {missing_or_stale}；{watchdog_after}s 未更新，主程序退出以觸發容器重啟")
+            os._exit(1)
     for t in threads:
         t.join(timeout=10)
     log("已停止")

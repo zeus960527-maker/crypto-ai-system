@@ -200,18 +200,42 @@ def _derivatives_loop(sym, stop):
             except Exception as e:
                 _log(f"[{sym}] Funding 暫不可用：{e}")
             try:
-                trades = exchange.fetch_trades(ccxt_symbol, since=bucket_ms, limit=500)
-                buy = sell = 0.0
-                for tr in trades or []:
-                    amount = float(tr.get("amount") or 0)
-                    side = str(tr.get("side") or "").lower()
-                    if side == "buy": buy += amount
-                    elif side == "sell": sell += amount
-                trade_count = len(trades or [])
-                if trade_count:
+                # 分頁拉取本根 5m K 線成交；避免單次 limit=500 只涵蓋 BTC 的短暫片段。
+                all_trades, seen = [], set()
+                cursor = bucket_ms
+                complete = False
+                for _page in range(20):
+                    batch = exchange.fetch_trades(ccxt_symbol, since=cursor, limit=500) or []
+                    if not batch:
+                        complete = True
+                        break
+                    fresh = []
+                    for tr in batch:
+                        tid = tr.get("id") or f"{tr.get('timestamp')}:{tr.get('side')}:{tr.get('amount')}"
+                        if tid not in seen:
+                            seen.add(tid); fresh.append(tr)
+                    all_trades.extend(fresh)
+                    last_ts = max(int(t.get("timestamp") or cursor) for t in batch)
+                    if len(batch) < 500 or last_ts >= now_ms - 1000:
+                        complete = True
+                        break
+                    if last_ts <= cursor:
+                        break
+                    cursor = last_ts + 1
+                # 如果 20 頁仍未追到現在，標記缺值，不把不完整片段當成完整 CVD。
+                if all_trades and complete:
+                    buy = sell = 0.0
+                    for tr in all_trades:
+                        amount = float(tr.get("amount") or 0)
+                        side = str(tr.get("side") or "").lower()
+                        if side == "buy": buy += amount
+                        elif side == "sell": sell += amount
+                    trade_count = len(all_trades)
                     cvd = buy - sell
                     total = buy + sell
                     ratio = cvd / total if total > 0 else 0.0
+                elif all_trades:
+                    _log(f"[{sym}] CVD 本根成交超過分頁上限，略過不完整樣本")
             except Exception as e:
                 _log(f"[{sym}] CVD 成交資料暫不可用：{e}")
             from datetime import datetime, timezone

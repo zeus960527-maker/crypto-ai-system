@@ -7,6 +7,8 @@
 import os
 
 from sqlalchemy import text
+from common.db import get_engine
+from datetime import datetime, timezone, timedelta
 
 from common.accounts import DEFAULT_TRADE_SETTINGS, _acct_engine, _load_settings
 from common.config import OUTBOX_WRITER_USER, get_config
@@ -36,8 +38,23 @@ def _writer_settings():
     return dict(DEFAULT_TRADE_SETTINGS)
 
 
+def _latest_closed_bar(cfg):
+    """讀取最新已收盤 5m K 線時間；同一根 K 線只觸發一次模型評估。"""
+    engine = get_engine("strategy", pool_size=2, max_overflow=1)
+    closed_before_ms = int((datetime.now(timezone.utc).timestamp() * 1000) // 300000 * 300000 - 300000)
+    with engine.connect() as conn:
+        value = conn.execute(text(f"""
+            SELECT MAX(open_time) FROM {cfg.table}
+            WHERE timeframe='5m' AND open_time <= :cutoff
+        """), {"cutoff": closed_before_ms}).scalar()
+    if value is None:
+        return None
+    return datetime.fromtimestamp(float(value) / 1000.0, tz=timezone.utc)
+
+
 def run(stop):
-    _log(f"訊號掃描服務已啟動（每 {SIGNAL_INTERVAL_SEC:.0f} 秒，策略設定取自帳號 {OUTBOX_WRITER_USER}）")
+    _log(f"訊號掃描服務已啟動（每 {SIGNAL_INTERVAL_SEC:.0f} 秒輪詢；每根已收盤 K 線僅評估一次）")
+    last_evaluated = {}
     while not stop.is_set():
         s = _writer_settings()
         thresh = s.get("ai_confidence_thresh", 25)
@@ -50,8 +67,13 @@ def run(stop):
             if stop.is_set():
                 break
             try:
+                closed_bar = _latest_closed_bar(cfg)
+                if closed_bar is None or last_evaluated.get(sym) == closed_bar:
+                    continue
                 compute_signals(cfg, SIGNAL_TF, thresh, style, days=days,
                                 save_outbox=True, apply_outbox_memory=False)
+                last_evaluated[sym] = closed_bar
+                _log(f"{sym} 已評估新收盤 K 線：{closed_bar.isoformat()}")
             except Exception as e:
                 _log(f"{sym} 掃描失敗：{e!r}")
         beat("signals")

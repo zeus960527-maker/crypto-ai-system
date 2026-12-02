@@ -8,3 +8,4 @@ cryptography>=42
 requests>=2.31
 python-dotenv>=1.0
 scikit-learn>=1.4
+scipy>=1.11

@@ -366,24 +366,28 @@ def load_historical_data(cfg, tf=None, days=95):
         cols = "timeframe, open_time, open_price, high_price, low_price, close_price, volume"
         tfs = [tf] if tf else ["5m", "15m", "1h", "4h"]
         dfs = []
-        since_ms = int((datetime.now(TAIWAN_TZ).timestamp() - max(1, int(days)) * 86400) * 1000)
+        # 不用 open_time >= since_ms：欄位可能是 BIGINT(ms) 或 TIMESTAMPTZ，
+        # 與整數毫秒比較在 Postgres 會型別轉換錯誤或濾掉全部資料。
+        # 改為只依 LIMIT 取最新 N 根，再在 pandas 端依天數裁切。
         with _engine().connect() as conn:
             for t_item in tfs:
-                limit_rows = max(500, int(max(1, days) * {"5m": 288, "15m": 96, "1h": 24, "4h": 6}[t_item] * 1.15))
+                limit_rows = max(500, int(max(1, days) * {"5m": 288, "15m": 96, "1h": 24, "4h": 6}[t_item] * 1.25))
                 sql = text(f"""
                     SELECT {cols} FROM {cfg.table}
-                    WHERE timeframe = :tf AND open_time >= :since_ms
+                    WHERE timeframe = :tf
                     ORDER BY open_time DESC
                     LIMIT :lim
                 """)
-                part = pd.read_sql(sql, con=conn, params={"tf": t_item, "since_ms": since_ms, "lim": limit_rows})
+                part = pd.read_sql(sql, con=conn, params={"tf": t_item, "lim": limit_rows})
                 if not part.empty:
                     dfs.append(part)
         if not dfs:
+            _log(f"load_historical_data({cfg.symbol}): 資料表無資料", tag="data")
             return pd.DataFrame()
         raw = pd.concat(dfs, ignore_index=True)
         df = raw.drop_duplicates(subset=["timeframe", "open_time"], keep="last").sort_values("open_time").reset_index(drop=True)
-    except Exception:
+    except Exception as e:
+        _log(f"load_historical_data({cfg.symbol}) 失敗：{e!r}", tag="data")
         return pd.DataFrame()
 
     df["symbol"] = cfg.symbol
@@ -394,6 +398,10 @@ def load_historical_data(cfg, tf=None, days=95):
     else:
         df["open_time"] = pd.to_datetime(df["open_time"], errors="coerce", utc=True)
     df["open_time"] = df["open_time"].dt.tz_convert("Asia/Taipei").dt.tz_localize(None)
+    # 依天數裁切（在時間型別轉換之後）
+    if days and not df.empty:
+        cutoff = df["open_time"].max() - pd.Timedelta(days=max(1, int(days)))
+        df = df[df["open_time"] >= cutoff].reset_index(drop=True)
     # 僅將衍生品快照向後合併到 5m K 線；絕不使用未來時間的 OI/Funding/CVD。
     try:
         from .market_data import load_metrics

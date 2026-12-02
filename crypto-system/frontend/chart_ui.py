@@ -28,7 +28,7 @@ def _cached_outbox_signals(symbol, tf, since_time):
 core.set_outbox_loader(_cached_outbox_signals)
 
 
-@st.cache_data(ttl=15, show_spinner=False)
+@st.cache_data(ttl=8, show_spinner=False)
 def _cached_historical_data(symbol, days):
     cfg = COINS[symbol]
     return load_historical_data(cfg, None, days=days)
@@ -337,8 +337,21 @@ def _render_live_kline_chart(cfg, tf, trade_panel=None):
         return
 
     last_row = df_tf.iloc[-1]
-    # 不把進行中 K 線的 close 放進簽名，避免每次報價變動都重建整個 Plotly bundle。
-    sig = (len(df_tf), df_tf["open_time"].iloc[0], df_tf["open_time"].iloc[-1], _outbox_stamp(cfg.symbol, tf), user_thresh, trade_style, bt_days)
+    # 簽名包含最新一根的 OHLC（收盤價四捨五入到合理精度），讓進行中 K 線也會刷新。
+    # 新開的 K 線會改變 open_time / len，同樣觸發重建。
+    _px_prec = 2 if float(last_row["close_price"]) >= 100 else 4
+    sig = (
+        len(df_tf),
+        str(df_tf["open_time"].iloc[0]),
+        str(df_tf["open_time"].iloc[-1]),
+        round(float(last_row["close_price"]), _px_prec),
+        round(float(last_row["high_price"]), _px_prec),
+        round(float(last_row["low_price"]), _px_prec),
+        _outbox_stamp(cfg.symbol, tf),
+        user_thresh,
+        trade_style,
+        bt_days,
+    )
     bundle_key = f"_bundle_{cfg.table}_{tf}"
     cached_bundle = st.session_state.get(bundle_key)
     if cached_bundle is not None and cached_bundle["sig"] == sig:

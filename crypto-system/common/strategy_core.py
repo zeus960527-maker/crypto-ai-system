@@ -62,14 +62,14 @@ _WAVES = (WAVE_SMALL, WAVE_LARGE, WAVE_RANGE)   # outbox 的 wave_size 欄位允
 # 損益兩平機率約 35~41%。含成本期望值檢查（TRADE_MIN_EXPECTANCY_R）本身已擋掉負期望單，
 # 所以 AI 門檻只需高於損益兩平並留安全邊際，不必設到 70% 以上。
 _WAVE_THRESHOLDS = {
-    "保守": {WAVE_SMALL: 55.0, WAVE_LARGE: 60.0, WAVE_RANGE: 52.0},
-    "平衡": {WAVE_SMALL: 52.0, WAVE_LARGE: 56.0, WAVE_RANGE: 50.0},
-    "積極": {WAVE_SMALL: 50.0, WAVE_LARGE: 53.0, WAVE_RANGE: 48.0},
+    "保守": {WAVE_SMALL: 50.0, WAVE_LARGE: 55.0, WAVE_RANGE: 47.0},
+    "平衡": {WAVE_SMALL: 47.0, WAVE_LARGE: 51.0, WAVE_RANGE: 45.0},
+    "積極": {WAVE_SMALL: 45.0, WAVE_LARGE: 48.0, WAVE_RANGE: 43.0},
 }
 _WAVE_MIN_RR = {WAVE_SMALL: 1.6, WAVE_LARGE: 2.0, WAVE_RANGE: 1.5}
 
 # 門檻上下限與使用者可設定的最小值（皆可用環境變數覆寫；前後端要設成一致）
-AI_THRESH_FLOOR = float(get_config("AI_THRESH_FLOOR", "45"))      # 任何型態的 AI 門檻最低值（%）
+AI_THRESH_FLOOR = float(get_config("AI_THRESH_FLOOR", "40"))      # 任何型態的 AI 門檻最低值（%）
 AI_THRESH_CEIL = float(get_config("AI_THRESH_CEIL", "90"))
 USER_THRESH_MIN = int(float(get_config("AI_USER_THRESH_MIN", "40")))  # 使用者門檻設定的最小值（%）
 

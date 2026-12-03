@@ -663,6 +663,31 @@ def calculate_ai_tp_sl(row, is_long, ai_prob, model_sl_reg=None, model_tp_reg=No
     return stop_mult, rr_ratio, 0.0, False
 
 
+# ===== 止盈距離上限（ATR 倍數）：止盈距離 = 止損距離 × RR，結構止損一寬、RR 一放大就會遠到碰不到，
+# 所以另外限制「止盈離進場價最多幾 ATR」。可用環境變數 TP_MAX_ATR_SMALL / _LARGE / _RANGE 覆寫。=====
+_TP_MAX_ATR_DEFAULT = {WAVE_SMALL: 3.0, WAVE_LARGE: 6.0, WAVE_RANGE: 2.5}
+_TP_MAX_ATR_ENV = {WAVE_SMALL: "SMALL", WAVE_LARGE: "LARGE", WAVE_RANGE: "RANGE"}
+
+
+def _tp_max_atr(wave):
+    w = wave if wave in _TP_MAX_ATR_DEFAULT else WAVE_SMALL
+    return float(get_config(f"TP_MAX_ATR_{_TP_MAX_ATR_ENV[w]}", str(_TP_MAX_ATR_DEFAULT[w])))
+
+
+def _cap_rr(wave, risk, atr, rr):
+    """把盈虧比壓低到「止盈距離 <= 該波動類型的 TP_MAX_ATR × ATR」；被壓低後 RR 若不足最低 RR，訊號會被後面的過濾擋掉。"""
+    try:
+        if np.isfinite(risk) and risk > 0 and np.isfinite(atr) and atr > 0:
+            return float(min(rr, _tp_max_atr(wave) * atr / risk))
+    except Exception:
+        pass
+    return rr
+
+
+def _wave_at(df, i):
+    return df["Wave_Size"].iloc[i] if "Wave_Size" in df.columns else WAVE_SMALL
+
+
 def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
     h = high_arr[start:]
     l = low_arr[start:]
@@ -1034,6 +1059,7 @@ def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
             else:
                 # 無 AI 時優先用結構，並限制在合理範圍
                 risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
+            dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry - risk, entry + risk * dyn_rr, "LONG"
         else:
             sw = swing_high_arr[i]
@@ -1044,6 +1070,7 @@ def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
                 risk = max(min(struct_risk, ai_risk), atr * 0.7)
             else:
                 risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
+            dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry + risk, entry - risk * dyn_rr, "SHORT"
         df.iloc[i, ci("Stop_Loss")] = sl
         df.iloc[i, ci("Take_Profit")] = tp
@@ -1102,6 +1129,7 @@ def _label_candidates(df, tf):
             struct_sl = np.nanmax(high[max(0, p-9):p+1]) + a * 0.15
             risk = min(max(struct_sl - e, a * 0.8), a * 3.5)
         sl_m = risk / a
+        rr_m = _cap_rr(w, risk, a, rr_m)   # 與實際出場同一套止盈距離上限
         tp_m = sl_m * rr_m
         if not (np.isfinite(a) and a > 0) or p + H >= n:   # 後面資料不夠長的K線沒有答案，不拿來學
             continue
@@ -1289,10 +1317,12 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
         if is_l:
             struct_sl = (sw_low - atr * 0.15) if pd.notna(sw_low) else entry - atr * dyn_stop_mult
             risk = (dyn_stop_mult * atr) if ai_driven else min(max(entry - struct_sl, atr * 0.8), atr * 3.5)
+            dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry - risk, entry + risk * dyn_rr, 'LONG'
         else:
             struct_sl = (sw_high + atr * 0.15) if pd.notna(sw_high) else entry + atr * dyn_stop_mult
             risk = (dyn_stop_mult * atr) if ai_driven else min(max(struct_sl - entry, atr * 0.8), atr * 3.5)
+            dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry + risk, entry - risk * dyn_rr, 'SHORT'
             
         stop_losses.append(sl)

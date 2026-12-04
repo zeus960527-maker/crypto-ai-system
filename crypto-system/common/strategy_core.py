@@ -14,6 +14,11 @@
   有自己獨立的 AI 止損/止盈/進場模型與「一波一單」計數（同方向可在冷卻 K 線數之後再進場）。
   只在偵測到區間行情、且價格位於上/下緣時才取代原本的趨勢候選訊號；其餘 K 線的趨勢訊號邏輯完全不變。
   環境變數 RANGE_SIGNALS=0 可整個關閉。
+
+【ICT 確認】在上述所有候選訊號（小波動 / 大波動 / 區間）之上，再要求 ICT 條件達到最低分數：
+  流動性掃蕩、結構轉換（MSS/BOS + 位移）、FVG 回測、Order Block 回測、折價/溢價區。
+  只會「刪掉」不符合的候選，不會新增訊號；止損止盈、AI 門檻、下單流程不變。
+  環境變數 ICT_ENABLED=0 可整個關閉（行為與加入 ICT 前相同）。
 """
 import threading
 from dataclasses import dataclass
@@ -45,6 +50,23 @@ COINS = {
 TF_STEP = {"5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h"}
 OUTBOX_TABLE = "strategy_signal_outbox"
 FEATURE_COLS = ["RSI", "vol_ratio", "body_ratio", "atr_ratio", "ema_diff", "macro_trend_bias", "macro_sentiment", "pattern_bullish_score", "pattern_bearish_score", "dir_sign", "ret_1", "ret_3", "ret_6", "ret_12", "realized_vol_20", "upper_wick_ratio", "lower_wick_ratio", "close_position", "ema21_distance_atr", "ema50_distance_atr", "channel_position", "trend_slope_atr", "volume_zscore", "rsi_change_3", "hour_sin", "hour_cos", "is_range"]
+
+# ===== ICT 設定（皆可用環境變數覆寫；前後端要設成一致）=====
+ICT_ENABLED = get_config("ICT_ENABLED", "1").lower() not in ("0", "false", "off", "no")
+ICT_MIN_SCORE = int(float(get_config("ICT_MIN_SCORE", "2")))           # 5 項 ICT 條件至少成立幾項
+ICT_KILLZONE_ONLY = get_config("ICT_KILLZONE_ONLY", "0").lower() in ("1", "true", "on", "yes")  # 只在 Killzone 出訊號
+ICT_SWING_BARS = 2            # 擺動點：左右各幾根 K 線（右側幾根收完才算確認）
+ICT_LIQUIDITY_LOOKBACK = 20   # 流動性：前幾根 K 線的最高/最低
+ICT_EVENT_WINDOW = 12         # 掃蕩 / 結構轉換發生後，幾根 K 線內仍有效
+ICT_DISPLACEMENT_ATR = 0.8    # 位移 K 線：實體至少幾 ATR
+ICT_FVG_MIN_ATR = 0.10        # FVG 缺口至少幾 ATR
+ICT_ZONE_MAX_AGE = 48         # FVG / Order Block 最多保留幾根 K 線
+ICT_OB_SEARCH = 10            # 結構突破前，往回幾根找最後一根反向 K 線當 Order Block
+ICT_DEALING_RANGE = 48        # 折價/溢價區：前幾根 K 線的高低點中線
+ICT_KILLZONES_NY = ((2, 5), (7, 10))   # 紐約時間：倫敦 02:00-05:00、紐約上午 07:00-10:00
+
+if ICT_ENABLED:
+    FEATURE_COLS += ["ict_score", "ict_killzone"]
 
 # ===== 大小波動設定（可自行調整）=====
 WAVE_SMALL = "小波動"
@@ -708,6 +730,110 @@ def judge_tp_sl(direction, sl, tp, high_arr, low_arr, start):
     return "成功" if tp_pos[0] < sl_pos[0] else "未達標"
 
 
+def _ict_zone_retests(df, new_zones, is_long):
+    """追蹤多方（支撐）或空方（壓力）區域，回傳每根 K 線是否回測到仍有效的區域。
+    new_zones: {形成位置: [(下緣, 上緣), ...]}。形成當根不算回測；收盤穿越區域或超過保留根數即失效。"""
+    high, low, close = df["high_price"].values, df["low_price"].values, df["close_price"].values
+    hit = np.zeros(len(df), dtype=bool)
+    active = []   # (形成位置, 下緣, 上緣)
+    for i in range(len(df)):
+        kept = []
+        for born, bottom, top in active:
+            broken = close[i] < bottom if is_long else close[i] > top
+            if broken or i - born > ICT_ZONE_MAX_AGE:
+                continue
+            kept.append((born, bottom, top))
+            if low[i] <= top and high[i] >= bottom:
+                hit[i] = True
+        active = kept + [(i, b, t) for b, t in new_zones.get(i, [])]
+    return hit
+
+
+def add_ict_features(df):
+    """計算 ICT 條件（全部只用當根 K 線及之前的資料，沒有未來資訊）。
+    輸出 ICT_Long_Score / ICT_Short_Score（0~5）與 ict_killzone。"""
+    df = df.copy()
+    o, h, l, c = df["open_price"], df["high_price"], df["low_price"], df["close_price"]
+    atr = df["ATR"].replace(0, np.nan)
+    k, win = ICT_SWING_BARS, ICT_EVENT_WINDOW
+
+    def _recent(event):
+        return event.fillna(False).astype(float).rolling(win, min_periods=1).max().astype(bool)
+
+    # 1. 流動性掃蕩：刺穿前低/前高後，收盤收回
+    prior_low = l.rolling(ICT_LIQUIDITY_LOOKBACK).min().shift(1)
+    prior_high = h.rolling(ICT_LIQUIDITY_LOOKBACK).max().shift(1)
+    sweep_long = _recent((l < prior_low) & (c > prior_low))
+    sweep_short = _recent((h > prior_high) & (c < prior_high))
+
+    # 2. 結構轉換 MSS/BOS：帶位移的 K 線收盤突破最近一個「已確認」的擺動點
+    pivot_high = h.shift(k) == h.rolling(2 * k + 1).max()
+    pivot_low = l.shift(k) == l.rolling(2 * k + 1).min()
+    swing_high = h.shift(k).where(pivot_high).ffill().shift(1)
+    swing_low = l.shift(k).where(pivot_low).ffill().shift(1)
+    displaced = (c - o).abs() >= ICT_DISPLACEMENT_ATR * atr
+    bos_up = (c > swing_high) & (c.shift(1) <= swing_high) & (c > o) & displaced
+    bos_down = (c < swing_low) & (c.shift(1) >= swing_low) & (c < o) & displaced
+    mss_long, mss_short = _recent(bos_up), _recent(bos_down)
+
+    # 3. FVG：三根 K 線之間的缺口，之後價格回到缺口
+    min_gap = ICT_FVG_MIN_ATR * atr
+    fvg_up = ((l - h.shift(2)) >= min_gap) & (c.shift(1) > o.shift(1))
+    fvg_down = ((l.shift(2) - h) >= min_gap) & (c.shift(1) < o.shift(1))
+    zones_up = {int(i): [(h.iat[i - 2], l.iat[i])] for i in np.flatnonzero(fvg_up.values)}
+    zones_down = {int(i): [(h.iat[i], l.iat[i - 2])] for i in np.flatnonzero(fvg_down.values)}
+    fvg_long = _ict_zone_retests(df, zones_up, True)
+    fvg_short = _ict_zone_retests(df, zones_down, False)
+
+    # 4. Order Block：造成結構突破前的最後一根反向 K 線，之後價格回測
+    def _order_blocks(breaks, bullish):
+        zones = {}
+        for i in np.flatnonzero(breaks.fillna(False).values):
+            for j in range(i - 1, max(-1, i - 1 - ICT_OB_SEARCH), -1):
+                opposite = c.iat[j] < o.iat[j] if bullish else c.iat[j] > o.iat[j]
+                if opposite:
+                    zones[int(i)] = [(l.iat[j], h.iat[j])]
+                    break
+        return zones
+
+    ob_long = _ict_zone_retests(df, _order_blocks(bos_up, True), True)
+    ob_short = _ict_zone_retests(df, _order_blocks(bos_down, False), False)
+
+    # 5. 折價區做多、溢價區做空
+    equilibrium = (h.rolling(ICT_DEALING_RANGE).max().shift(1) + l.rolling(ICT_DEALING_RANGE).min().shift(1)) / 2.0
+    discount, premium = c < equilibrium, c > equilibrium
+
+    long_parts = (sweep_long, mss_long, fvg_long, ob_long, discount)
+    short_parts = (sweep_short, mss_short, fvg_short, ob_short, premium)
+    df["ICT_Long_Score"] = sum(np.asarray(x, dtype=int) for x in long_parts)
+    df["ICT_Short_Score"] = sum(np.asarray(x, dtype=int) for x in short_parts)
+
+    # Killzone：資料庫時間為台北時間，轉成紐約時間判斷（自動處理夏令時間）
+    ny_hour = df["open_time"].dt.tz_localize("Asia/Taipei").dt.tz_convert("America/New_York").dt.hour
+    in_zone = np.zeros(len(df), dtype=bool)
+    for start, end in ICT_KILLZONES_NY:
+        in_zone |= ((ny_hour >= start) & (ny_hour < end)).values
+    df["ict_killzone"] = in_zone.astype(float)
+    return df
+
+
+def apply_ict_filter(df):
+    """用 ICT 分數過濾既有候選訊號（只刪不增）。"""
+    if not ICT_ENABLED:
+        return df
+    df = add_ict_features(df)
+    long_ok = df["ICT_Long_Score"] >= ICT_MIN_SCORE
+    short_ok = df["ICT_Short_Score"] >= ICT_MIN_SCORE
+    if ICT_KILLZONE_ONLY:
+        in_zone = df["ict_killzone"] > 0
+        long_ok, short_ok = long_ok & in_zone, short_ok & in_zone
+    df["Base_Long"] = df["Base_Long"].astype(bool) & long_ok
+    df["Base_Short"] = df["Base_Short"].astype(bool) & short_ok
+    df["dir_sign"] = np.where(df["Base_Short"] & ~df["Base_Long"], -1.0, 1.0)
+    df["ict_score"] = np.where(df["dir_sign"] > 0, df["ICT_Long_Score"], df["ICT_Short_Score"]).astype(float)
+    return df
+
+
 def build_candidate_signals(df, tf, higher_tf_dfs=None):
     """候選訊號改為「計分制」：以下 9 項條件各計 1 分，總分 >= 1 即出 Base 訊號。
     1. 結構/型態/突破  2. 實體比例  3. RSI 區間  4. 量能放大
@@ -888,6 +1014,7 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     df["Stop_Loss"] = np.nan
     df["Take_Profit"] = np.nan
     df = add_range_candidates(df, tf)   # 區間震盪候選（偵測不到區間時只多一欄 is_range=0，其餘完全不變）
+    df = apply_ict_filter(df)           # ICT 確認：套用在趨勢與區間候選之上
     return df
 
 
@@ -1270,7 +1397,7 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
 
     # 只使用經時間外資料校準的機率；模型不可用時不產生訊號。
     df["AI_Threshold"] = threshold_values
-    df["Model_Version"] = "lgbm-cal-ev-v2"
+    df["Model_Version"] = "lgbm-cal-ev-v2-ict" if ICT_ENABLED else "lgbm-cal-ev-v2"
     df["AI_Prob"] = np.nan
     df["Long_Signal"] = False
     df["Short_Signal"] = False

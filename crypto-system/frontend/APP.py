@@ -794,7 +794,7 @@ def render_settings_popover(user):
 
             st.markdown("---")
             st.markdown("#### 🎛️ AI 策略與過濾參數")
-            ai_thresh = st.slider("AI 信心分數過濾門檻 (%)（70 = 基準；調低會增加訊號數量）", 40, 90, max(40, min(90, int(s.get("ai_confidence_thresh", 70)))), 5)
+            ai_thresh = st.slider("AI 信心分數過濾門檻 (%)（70 = 基準；調低會增加訊號數量）", 30, 90, max(30, min(90, int(s.get("ai_confidence_thresh", 70)))), 5)
             style = st.selectbox("交易風格偏好", ["保守 (高勝率)", "平衡 (預設)", "積極 (多頻次)"],
                                  index=0 if "保守" in str(s.get("trade_style", "保守 (高勝率)")) or s.get("trade_style") in (None, "積極") else (1 if "平衡" in str(s.get("trade_style", "")) else 2))
 

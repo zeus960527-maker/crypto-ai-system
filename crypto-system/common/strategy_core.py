@@ -84,16 +84,16 @@ _WAVES = (WAVE_SMALL, WAVE_LARGE, WAVE_RANGE)   # outbox 的 wave_size 欄位允
 # 損益兩平機率約 35~41%。含成本期望值檢查（TRADE_MIN_EXPECTANCY_R）本身已擋掉負期望單，
 # 所以 AI 門檻只需高於損益兩平並留安全邊際，不必設到 70% 以上。
 _WAVE_THRESHOLDS = {
-    "保守": {WAVE_SMALL: 50.0, WAVE_LARGE: 55.0, WAVE_RANGE: 47.0},
-    "平衡": {WAVE_SMALL: 47.0, WAVE_LARGE: 51.0, WAVE_RANGE: 45.0},
-    "積極": {WAVE_SMALL: 45.0, WAVE_LARGE: 48.0, WAVE_RANGE: 43.0},
+    "保守": {WAVE_SMALL: 44.0, WAVE_LARGE: 49.0, WAVE_RANGE: 42.0},
+    "平衡": {WAVE_SMALL: 42.0, WAVE_LARGE: 46.0, WAVE_RANGE: 40.0},
+    "積極": {WAVE_SMALL: 40.0, WAVE_LARGE: 43.0, WAVE_RANGE: 38.0},
 }
 _WAVE_MIN_RR = {WAVE_SMALL: 1.6, WAVE_LARGE: 2.0, WAVE_RANGE: 1.5}
 
 # 門檻上下限與使用者可設定的最小值（皆可用環境變數覆寫；前後端要設成一致）
-AI_THRESH_FLOOR = float(get_config("AI_THRESH_FLOOR", "40"))      # 任何型態的 AI 門檻最低值（%）
+AI_THRESH_FLOOR = float(get_config("AI_THRESH_FLOOR", "35"))      # 任何型態的 AI 門檻最低值（%）
 AI_THRESH_CEIL = float(get_config("AI_THRESH_CEIL", "90"))
-USER_THRESH_MIN = int(float(get_config("AI_USER_THRESH_MIN", "40")))  # 使用者門檻設定的最小值（%）
+USER_THRESH_MIN = int(float(get_config("AI_USER_THRESH_MIN", "30")))  # 使用者門檻設定的最小值（%）
 
 
 def clamp_user_thresh(value, default=70):
@@ -934,13 +934,13 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
 
     # ===== 計分制候選：總分門檻、多空分差、硬性條件皆可用環境變數調整 =====
     # AI 模型至少要有約 MODEL_MIN_LABELS 筆候選才能訓練；候選太少會完全沒有 AI 訊號。
-    #   CAND_MIN_SCORE   總分至少幾分（滿分 9，預設 5）
+    #   CAND_MIN_SCORE   總分至少幾分（滿分 9，預設 4）
     #   CAND_MIN_MARGIN  多空分數至少差幾分（預設 2）
     #   CAND_HARD        必須「全部通過」的條件，逗號分隔，可用：macro,ema,htf,volume,close,chase
     #                    預設只要求 macro,ema,htf（趨勢方向、均線排列、高週期共振）；量能/收盤位置/不追價只計分。
     #                    候選仍不足時，可改成 CAND_HARD=macro,ema 再放寬。
     #                    設成 macro,ema,htf,volume,close,chase 即還原舊的高篩選模式（並搭配 CAND_MIN_SCORE=6、CAND_MIN_MARGIN=2）。
-    MIN_SCORE = int(float(get_config("CAND_MIN_SCORE", "5")))
+    MIN_SCORE = int(float(get_config("CAND_MIN_SCORE", "4")))
     MIN_SCORE_MARGIN = int(float(get_config("CAND_MIN_MARGIN", "2")))
     hard = {x.strip().lower() for x in get_config("CAND_HARD", "macro,ema,htf").split(",") if x.strip()}
 
@@ -1465,7 +1465,7 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
     # 依「這張單實際使用的 SL/TP」與所屬行情型態檢查最低 RR，再計算含成本期望值。
     # 成本為往返手續費+滑價的保守預設，可由 TRADE_ROUNDTRIP_COST_PCT 覆寫。
     cost_pct = max(0.0, float(get_config("TRADE_ROUNDTRIP_COST_PCT", "0.0012")))
-    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.05")))
+    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.02")))
     for i in range(len(df)):
         if not (bool(df["Long_Signal"].iloc[i]) or bool(df["Short_Signal"].iloc[i])):
             continue
@@ -1649,7 +1649,7 @@ def filter_signals_by_expectancy(df):
         return df
     df = df.copy()
     cost_pct = max(0.0, float(get_config("TRADE_ROUNDTRIP_COST_PCT", "0.0012")))
-    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.05")))
+    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.02")))
     for i in range(len(df)):
         is_long = bool(df["Long_Signal"].iloc[i])
         is_short = bool(df["Short_Signal"].iloc[i])

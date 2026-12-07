@@ -937,12 +937,12 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     #   CAND_MIN_SCORE   總分至少幾分（滿分 9，預設 4）
     #   CAND_MIN_MARGIN  多空分數至少差幾分（預設 2）
     #   CAND_HARD        必須「全部通過」的條件，逗號分隔，可用：macro,ema,htf,volume,close,chase
-    #                    預設只要求 macro,ema,htf（趨勢方向、均線排列、高週期共振）；量能/收盤位置/不追價只計分。
+    #                    預設只要求 macro,ema（趨勢方向、均線排列）；高週期共振/量能/收盤位置/不追價只計分。
     #                    候選仍不足時，可改成 CAND_HARD=macro,ema 再放寬。
     #                    設成 macro,ema,htf,volume,close,chase 即還原舊的高篩選模式（並搭配 CAND_MIN_SCORE=6、CAND_MIN_MARGIN=2）。
     MIN_SCORE = int(float(get_config("CAND_MIN_SCORE", "4")))
     MIN_SCORE_MARGIN = int(float(get_config("CAND_MIN_MARGIN", "2")))
-    hard = {x.strip().lower() for x in get_config("CAND_HARD", "macro,ema,htf").split(",") if x.strip()}
+    hard = {x.strip().lower() for x in get_config("CAND_HARD", "macro,ema").split(",") if x.strip()}
 
     # --- 多單條件 ---
     long_c1 = pre_break_long | df["Rule1_Long_Break"] | (df["pattern_bullish_score"] > 0) | (df["close_price"] > df["EMA_21"])

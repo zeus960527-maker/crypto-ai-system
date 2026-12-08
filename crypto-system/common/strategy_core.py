@@ -1337,11 +1337,23 @@ def _train_ai_model_uncached(df, key):
         from sklearn.linear_model import LogisticRegression
         from sklearn.metrics import brier_score_loss, log_loss
         base = lgb.LGBMClassifier(
-            n_estimators=160, learning_rate=0.025, max_depth=4, num_leaves=9,
-            min_child_samples=25, subsample=0.80, colsample_bytree=0.80,
+            n_estimators=int(float(get_config("MODEL_N_ESTIMATORS", "240"))),
+            learning_rate=float(get_config("MODEL_LEARNING_RATE", "0.04")),
+            max_depth=4, num_leaves=9,
+            min_child_samples=int(float(get_config("MODEL_MIN_CHILD", "20"))),
+            subsample=0.80, colsample_bytree=0.80,
             reg_lambda=2.0, class_weight=None, random_state=42, verbose=-1
         )
-        base.fit(X_train, y_train)
+        # 多空樣本嚴重失衡時（例如空 2684 / 多 178），模型只學到「多數方向、多數會輸」而對所有 K 線給出
+        # 幾乎相同的機率。這裡讓多、空兩個方向在訓練時的總權重相等；MODEL_BALANCE_DIR=0 可關閉。
+        fit_kwargs = {}
+        if get_config("MODEL_BALANCE_DIR", "1") != "0" and "dir_sign" in X_train.columns:
+            d = np.sign(X_train["dir_sign"].to_numpy(dtype=float))
+            n_l, n_s = int((d > 0).sum()), int((d < 0).sum())
+            if n_l >= 10 and n_s >= 10:
+                fit_kwargs["sample_weight"] = np.where(d > 0, len(d) / (2.0 * n_l), len(d) / (2.0 * n_s))
+                _log(f"{key} 多空權重平衡：train 多={n_l} 空={n_s}", tag="model")
+        base.fit(X_train, y_train, **fit_kwargs)
         raw = np.clip(base.predict_proba(X_cal)[:, 1], 1e-5, 1 - 1e-5)
         logits = np.log(raw / (1 - raw)).reshape(-1, 1)
         calibrator = LogisticRegression(C=1.0, max_iter=500)

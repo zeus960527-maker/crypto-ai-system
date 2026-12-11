@@ -120,10 +120,23 @@ def get_wave_thresholds(user_thresh=70, trade_style="保守"):
 # 各波動大小的 AI 輸出範圍：stop=止損(ATR倍)、tp=止盈距離(ATR倍)、rr=盈虧比、pb=進場回檔(ATR倍)
 # 調整：止損上限略降（更貼近結構）、止盈與 RR 上限提高（更積極止盈）
 WAVE_CLIP = {
-    WAVE_SMALL: {"stop": (0.7, 1.8), "tp": (1.2, 5.0), "rr": (1.4, 3.5), "pb": (0.0, 1.5)},
-    WAVE_LARGE: {"stop": (1.2, 3.0), "tp": (3.5, 14.0), "rr": (2.0, 7.0), "pb": (0.0, 3.0)},
-    WAVE_RANGE: {"stop": (0.6, 1.5), "tp": (0.8, 3.0), "rr": (1.0, 2.5), "pb": (0.0, 1.0)},
+    WAVE_SMALL: {"stop": (1.2, 2.2), "tp": (1.2, 5.0), "rr": (1.4, 3.5), "pb": (0.0, 1.5)},
+    WAVE_LARGE: {"stop": (1.8, 3.5), "tp": (3.5, 14.0), "rr": (2.0, 7.0), "pb": (0.0, 3.0)},
+    WAVE_RANGE: {"stop": (1.0, 1.8), "tp": (0.8, 3.0), "rr": (1.0, 2.5), "pb": (0.0, 1.0)},
 }
+
+# ===== 止損不要太近（可自行調整；也可用環境變數 MIN_STOP_ATR_SMALL / _LARGE / _RANGE、STRUCT_SL_BUFFER_ATR 覆寫）=====
+# 止損距離最少幾 ATR：低於這個距離很容易被一根針掃到。結構止損（swing 高低點）外側再留的緩衝也加大。
+_MIN_STOP_ATR_DEFAULT = {WAVE_SMALL: 1.2, WAVE_LARGE: 1.8, WAVE_RANGE: 1.0}
+STRUCT_SL_BUFFER_ATR = float(get_config("STRUCT_SL_BUFFER_ATR", "0.3"))
+MAX_STOP_ATR = float(get_config("MAX_STOP_ATR", "3.5"))
+
+
+def _min_stop_atr(wave):
+    w = wave if wave in _MIN_STOP_ATR_DEFAULT else WAVE_SMALL
+    key = {WAVE_SMALL: "SMALL", WAVE_LARGE: "LARGE", WAVE_RANGE: "RANGE"}[w]
+    return float(get_config(f"MIN_STOP_ATR_{key}", str(_MIN_STOP_ATR_DEFAULT[w])))
+
 
 # ===== 區間震盪設定（可自行調整）=====
 RANGE_ENABLED = get_config("RANGE_SIGNALS", "1").lower() not in ("0", "false", "off", "no")
@@ -138,8 +151,8 @@ RANGE_MIN_SCORE = 3               # 嚴格模式：4 項區間確認至少成立
 RANGE_OVERRIDE_TREND = True       # 區間邊緣的 K 線：區間訊號優先，取代同一根的趨勢候選（False = 只在沒有趨勢候選時才補區間單）
 RANGE_HORIZON_MULT = 0.5          # 區間單的觀察期 = 小波動的幾倍（區間單應該很快見分曉）
 RANGE_FALLBACK_RR = 1.8           # 區間單目標設為較容易到達的區間內側，不追求過遠止盈
-RANGE_SL_BUFFER_ATR = 0.35        # 止損放在區間外緣再外側幾 ATR
-RANGE_MIN_STOP_ATR = 0.6          # 止損距離最少幾 ATR（避免被雜訊洗掉）
+RANGE_SL_BUFFER_ATR = 0.5         # 止損放在區間外緣再外側幾 ATR
+RANGE_MIN_STOP_ATR = 1.0          # 止損距離最少幾 ATR（避免被雜訊洗掉）
 RANGE_TP_BUFFER_ATR = 0.30        # 止盈不超過區間另一端再往內幾 ATR（碰不到的止盈沒意義）
 RANGE_MIN_ROOM_ATR = 1.5          # 進場價離止盈目標至少要有幾 ATR 的空間，否則不出單
 RANGE_MIN_RR = 1.5                # 區間單最低盈虧比；仍須通過含成本期望值檢查
@@ -1177,26 +1190,27 @@ def fill_missing_tp_sl(df, model_sl_reg=None, model_tp_reg=None):
         if is_l:
             sw = swing_low_arr[i]
             # 結構止損：最近 swing low 再往下只留一點點緩衝（0.08 ATR），更貼近結構
-            struct_sl = (sw - atr * 0.08) if pd.notna(sw) else entry - atr * dyn_stop_mult
+            struct_sl = (sw - atr * STRUCT_SL_BUFFER_ATR) if pd.notna(sw) else entry - atr * dyn_stop_mult
             struct_risk = entry - struct_sl
             ai_risk = dyn_stop_mult * atr
+            min_risk = _min_stop_atr(_wave_at(df, i)) * atr
             if ai_driven:
-                # AI 有模型時：取「結構風險」與「AI 風險」的較小者（更貼近結構），但至少 0.7 ATR
-                risk = max(min(struct_risk, ai_risk), atr * 0.7)
+                # AI 有模型時：取「結構風險」與「AI 風險」的較大者（避免止損太近被掃），並套用最小止損距離
+                risk = min(max(struct_risk, ai_risk, min_risk), atr * MAX_STOP_ATR)
             else:
-                # 無 AI 時優先用結構，並限制在合理範圍
-                risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
+                risk = min(max(struct_risk, min_risk), atr * MAX_STOP_ATR)
             dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry - risk, entry + risk * dyn_rr, "LONG"
         else:
             sw = swing_high_arr[i]
-            struct_sl = (sw + atr * 0.08) if pd.notna(sw) else entry + atr * dyn_stop_mult
+            struct_sl = (sw + atr * STRUCT_SL_BUFFER_ATR) if pd.notna(sw) else entry + atr * dyn_stop_mult
             struct_risk = struct_sl - entry
             ai_risk = dyn_stop_mult * atr
+            min_risk = _min_stop_atr(_wave_at(df, i)) * atr
             if ai_driven:
-                risk = max(min(struct_risk, ai_risk), atr * 0.7)
+                risk = min(max(struct_risk, ai_risk, min_risk), atr * MAX_STOP_ATR)
             else:
-                risk = min(max(struct_risk, atr * 0.7), atr * 2.8)
+                risk = min(max(struct_risk, min_risk), atr * MAX_STOP_ATR)
             dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry + risk, entry - risk * dyn_rr, "SHORT"
         df.iloc[i, ci("Stop_Loss")] = sl
@@ -1454,13 +1468,15 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
         sw_low, sw_high = swing_low_arr[i], swing_high_arr[i]
         
         if is_l:
-            struct_sl = (sw_low - atr * 0.15) if pd.notna(sw_low) else entry - atr * dyn_stop_mult
-            risk = (dyn_stop_mult * atr) if ai_driven else min(max(entry - struct_sl, atr * 0.8), atr * 3.5)
+            struct_sl = (sw_low - atr * STRUCT_SL_BUFFER_ATR) if pd.notna(sw_low) else entry - atr * dyn_stop_mult
+            min_risk = _min_stop_atr(_wave_at(df, i)) * atr
+            risk = max(dyn_stop_mult * atr, min_risk) if ai_driven else min(max(entry - struct_sl, min_risk), atr * MAX_STOP_ATR)
             dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry - risk, entry + risk * dyn_rr, 'LONG'
         else:
-            struct_sl = (sw_high + atr * 0.15) if pd.notna(sw_high) else entry + atr * dyn_stop_mult
-            risk = (dyn_stop_mult * atr) if ai_driven else min(max(struct_sl - entry, atr * 0.8), atr * 3.5)
+            struct_sl = (sw_high + atr * STRUCT_SL_BUFFER_ATR) if pd.notna(sw_high) else entry + atr * dyn_stop_mult
+            min_risk = _min_stop_atr(_wave_at(df, i)) * atr
+            risk = max(dyn_stop_mult * atr, min_risk) if ai_driven else min(max(struct_sl - entry, min_risk), atr * MAX_STOP_ATR)
             dyn_rr = _cap_rr(_wave_at(df, i), risk, atr, dyn_rr)
             sl, tp, direction = entry + risk, entry - risk * dyn_rr, 'SHORT'
             

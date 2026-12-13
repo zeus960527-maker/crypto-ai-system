@@ -13,7 +13,7 @@
   下緣附近出現拒絕下跌的 K 線 → 做多；上緣附近出現拒絕上漲的 K 線 → 做空；止盈在區間另一端之前、止損放在區間外側。
   有自己獨立的 AI 止損/止盈/進場模型與「一波一單」計數（同方向可在冷卻 K 線數之後再進場）。
   只在偵測到區間行情、且價格位於上/下緣時才取代原本的趨勢候選訊號；其餘 K 線的趨勢訊號邏輯完全不變。
-  環境變數 RANGE_SIGNALS=0 可整個關閉。
+  【已拿掉】預設關閉（RANGE_SIGNALS 預設 0）；不再產生區間單。要重新啟用才設 RANGE_SIGNALS=1。
 
 【ICT 確認】在上述所有候選訊號（小波動 / 大波動 / 區間）之上，再要求 ICT 條件達到最低分數：
   流動性掃蕩、結構轉換（MSS/BOS + 位移）、FVG 回測、Order Block 回測、折價/溢價區。
@@ -53,7 +53,7 @@ FEATURE_COLS = ["RSI", "vol_ratio", "body_ratio", "atr_ratio", "ema_diff", "macr
 
 # ===== ICT 設定（皆可用環境變數覆寫；前後端要設成一致）=====
 ICT_ENABLED = get_config("ICT_ENABLED", "1").lower() not in ("0", "false", "off", "no")
-ICT_MIN_SCORE = int(float(get_config("ICT_MIN_SCORE", "2")))           # 5 項 ICT 條件至少成立幾項
+ICT_MIN_SCORE = int(float(get_config("ICT_MIN_SCORE", "1")))           # 5 項 ICT 條件至少成立幾項
 ICT_KILLZONE_ONLY = get_config("ICT_KILLZONE_ONLY", "0").lower() in ("1", "true", "on", "yes")  # 只在 Killzone 出訊號
 ICT_SWING_BARS = 2            # 擺動點：左右各幾根 K 線（右側幾根收完才算確認）
 ICT_LIQUIDITY_LOOKBACK = 20   # 流動性：前幾根 K 線的最高/最低
@@ -139,7 +139,7 @@ def _min_stop_atr(wave):
 
 
 # ===== 區間震盪設定（可自行調整）=====
-RANGE_ENABLED = get_config("RANGE_SIGNALS", "1").lower() not in ("0", "false", "off", "no")
+RANGE_ENABLED = get_config("RANGE_SIGNALS", "0").lower() not in ("0", "false", "off", "no")
 RANGE_LOOKBACK = {"5m": 48, "15m": 32, "1h": 24, "4h": 18}   # 區間上下緣取最近幾根 K 線的最高/最低（不含當根）
 RANGE_WIDTH_ATR = (2.5, 9.0)      # 區間寬度（ATR 倍數）：太窄沒空間賺、太寬不像區間
 RANGE_MAX_ER = 0.30               # 效率比 |淨位移|/路徑長：越低越是來回震盪；>此值視為有趨勢
@@ -869,8 +869,8 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     candle_rng = (df["high_price"] - df["low_price"]).replace(0, np.nan)
     close_pos = (df["close_price"] - df["low_price"]) / candle_rng
     # 嚴格收盤確認：多單收在 K 線上方 65%，空單收在下方 35%。
-    close_strong_long = close_pos >= 0.65
-    close_strong_short = close_pos <= 0.35
+    close_strong_long = close_pos >= 0.55   # 放寬：原 0.65
+    close_strong_short = close_pos <= 0.45   # 放寬：原 0.35
 
     # 距離通道的計算（用於「接近上軌」與「不追高」）
     dist_to_res = df["close_price"] - df["Trend_Resistance"]
@@ -921,8 +921,8 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     rsi_l_min, rsi_l_max = (50, 68) if is_5m else (48, 70)
     rsi_s_min, rsi_s_max = (32, 50) if is_5m else (30, 52)
     # 要求量能高於 20 根均量 1.30 倍，且 K 線實體夠明確。
-    vol_mult = 1.30
-    body_min = 0.45
+    vol_mult = 1.10   # 放寬：原 1.30
+    body_min = 0.35   # 放寬：原 0.45
 
     df["atr_ratio"] = df["ATR"] / df["close_price"].replace(0, np.nan)
     df["vol_ratio"] = df["volume"] / df["Vol_SMA20"].replace(0, np.nan)
@@ -953,8 +953,8 @@ def build_candidate_signals(df, tf, higher_tf_dfs=None):
     #                    預設只要求 macro,ema（趨勢方向、均線排列）；高週期共振/量能/收盤位置/不追價只計分。
     #                    候選仍不足時，可改成 CAND_HARD=macro,ema 再放寬。
     #                    設成 macro,ema,htf,volume,close,chase 即還原舊的高篩選模式（並搭配 CAND_MIN_SCORE=6、CAND_MIN_MARGIN=2）。
-    MIN_SCORE = int(float(get_config("CAND_MIN_SCORE", "4")))
-    MIN_SCORE_MARGIN = int(float(get_config("CAND_MIN_MARGIN", "2")))
+    MIN_SCORE = int(float(get_config("CAND_MIN_SCORE", "3")))
+    MIN_SCORE_MARGIN = int(float(get_config("CAND_MIN_MARGIN", "1")))
     hard = {x.strip().lower() for x in get_config("CAND_HARD", "macro,ema").split(",") if x.strip()}
 
     # --- 多單條件 ---
@@ -1493,7 +1493,7 @@ def add_trade_signals(df, model_bundle, user_thresh=35, trade_style="積極"):
     # 依「這張單實際使用的 SL/TP」與所屬行情型態檢查最低 RR，再計算含成本期望值。
     # 成本為往返手續費+滑價的保守預設，可由 TRADE_ROUNDTRIP_COST_PCT 覆寫。
     cost_pct = max(0.0, float(get_config("TRADE_ROUNDTRIP_COST_PCT", "0.0012")))
-    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.02")))
+    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.0")))
     for i in range(len(df)):
         if not (bool(df["Long_Signal"].iloc[i]) or bool(df["Short_Signal"].iloc[i])):
             continue
@@ -1677,7 +1677,7 @@ def filter_signals_by_expectancy(df):
         return df
     df = df.copy()
     cost_pct = max(0.0, float(get_config("TRADE_ROUNDTRIP_COST_PCT", "0.0012")))
-    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.02")))
+    min_ev_r = max(0.0, float(get_config("TRADE_MIN_EXPECTANCY_R", "0.0")))
     for i in range(len(df)):
         is_long = bool(df["Long_Signal"].iloc[i])
         is_short = bool(df["Short_Signal"].iloc[i])

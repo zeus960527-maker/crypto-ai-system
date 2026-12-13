@@ -120,8 +120,7 @@ def _build_chart_bundle(cfg, df_all_tf, tf, user_thresh=70, trade_style="保守 
     effective_thresh = wave_thresholds.get(core.WAVE_SMALL, 70.0)
     effective_thresh_label = (
         f"小波動 {wave_thresholds[core.WAVE_SMALL]:.0f}% / "
-        f"大波動 {wave_thresholds[core.WAVE_LARGE]:.0f}% / "
-        f"區間 {wave_thresholds[core.WAVE_RANGE]:.0f}%"
+        f"大波動 {wave_thresholds[core.WAVE_LARGE]:.0f}%"
     )
 
     full_view_df = view_df

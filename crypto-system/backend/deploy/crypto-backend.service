@@ -1,0 +1,22 @@
+# 安裝：sudo cp crypto-backend.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#       sudo systemctl enable --now crypto-backend
+# 看 log：journalctl -u crypto-backend -f
+[Unit]
+Description=Crypto strategy backend (fetcher / signals / trader / notifier)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crypto
+WorkingDirectory=/opt/crypto-system
+EnvironmentFile=/opt/crypto-system/.env
+Environment=PYTHONUNBUFFERED=1 TZ=Asia/Taipei
+ExecStart=/opt/crypto-system/.venv/bin/python backend/main.py
+Restart=always
+RestartSec=5
+# 優雅停止：main.py 收到 SIGTERM 會先結束各服務
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
